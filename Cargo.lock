@@ -4364,12 +4364,23 @@ dependencies = [
  "tempfile",
  "tiff",
  "time",
+ "tisser-codegen",
  "tokio",
  "toml",
  "tower",
  "tower-http",
  "tracing",
  "url",
+ "walkdir 3.1.0",
+]
+
+[[package]]
+name = "tisser-codegen"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "serde_json",
  "walkdir 3.1.0",
 ]
 

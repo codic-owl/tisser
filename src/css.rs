@@ -7,7 +7,11 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -17,6 +21,8 @@ pub struct CssConfig {
     pub source_dir: String,
     /// Logical public stylesheets mapped to source files under source_dir.
     pub entries: BTreeMap<String, String>,
+    /// Compiled entries whose references use the logical URL.
+    pub stable_urls: BTreeSet<String>,
     pub minify: bool,
     /// Minimum browser versions, e.g. safari = "13.1", chrome = "90".
     pub targets: BTreeMap<String, String>,
@@ -27,6 +33,7 @@ impl Default for CssConfig {
             enabled: false,
             source_dir: "styles".into(),
             entries: BTreeMap::new(),
+            stable_urls: BTreeSet::new(),
             minify: true,
             targets: BTreeMap::new(),
         }
@@ -78,6 +85,12 @@ impl CssConfig {
                 "invalid CSS entry URL: {logical}"
             );
             ensure!(css_path(source), "invalid CSS entry source: {source}");
+        }
+        for logical in &self.stable_urls {
+            ensure!(
+                self.entries.contains_key(logical),
+                "css.stable_urls must name a compiled CSS entry: {logical}"
+            );
         }
         for (name, value) in &self.targets {
             ensure!(

@@ -8,7 +8,7 @@ use super::super::{
     filesystem::{prune_derived_cache, remove_output, verify_existing},
     manifest::{Entry, Kind, Manifest, Plans},
     publication,
-    reports::{BuildContext, BuildReport},
+    reports::{BuildContext, BuildReport, PublicationTimings},
     runtime::{PrivatePublication, RuntimeSite},
 };
 use super::{EvaluatedBuild, PreparedAssets, PreparedBuild};
@@ -23,6 +23,7 @@ use std::{
     fs,
     path::Path,
     sync::Arc,
+    time::Instant,
 };
 
 type ManifestEntries = BTreeMap<String, Entry>;
@@ -153,6 +154,7 @@ impl EvaluatedBuild {
             let lease = publication::lease(&previous_output)?;
             (previous_output, lease)
         } else {
+            let stage_start = Instant::now();
             let replaced: BTreeSet<_> = outcomes
                 .iter()
                 .filter_map(|(path, outcome)| {
@@ -210,26 +212,39 @@ impl EvaluatedBuild {
                     entry.output_stamp = Stamp::read(&target);
                 }
             }
+            let mut timings = PublicationTimings {
+                stage: stage_start.elapsed(),
+                ..Default::default()
+            };
+            let verify_start = Instant::now();
             for (path, entry) in &mut manifest.entries {
                 let staged_path = stage.output().join(path);
                 // The public output may have been edited during staging. Never
                 // promote a manifest that describes different file contents.
-                ensure!(
-                    stage.verified_copy(path)
-                        || verify_existing(&staged_path, entry, false)?.is_some(),
-                    "output changed while staging: {path}"
-                );
-                entry.output_stamp = Stamp::read(&staged_path);
+                entry.output_stamp = match stage.verified_copy(path) {
+                    Some(stamp) => Some(stamp),
+                    None => {
+                        verify_existing(&staged_path, entry, false)?
+                            .with_context(|| format!("output changed while staging: {path}"))?
+                            .0
+                    }
+                };
             }
             if config.cache.incremental_index {
                 let (inventory, _) = file_index::Inventory::read(stage.output(), None, true)?;
                 manifest.inventories.insert("dist".into(), inventory);
             }
             let lease = publication::lease(stage.output())?;
-            (
-                stage.commit(&lifecycle.root, &previous_output, &old, &manifest)?,
-                lease,
-            )
+            timings.verify = verify_start.elapsed();
+            let output = stage.commit(
+                &lifecycle.root,
+                &previous_output,
+                &old,
+                &manifest,
+                &mut timings,
+            )?;
+            report.publication = Some(timings);
+            (output, lease)
         };
         // Runtime images are a derived cache, recoverable on the next build.
         // The static publication is already complete.

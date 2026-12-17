@@ -9,6 +9,9 @@ license = "MIT OR Apache-2.0"
 publish = false # Enable for the first crates.io release.
 include = ["/src/**", "/build.rs", "/examples/**", "/tests/**", "/docs/**", "/public/vendor/htmx.min.js", "/public/vendor/htmx.LICENSE", "/Cargo.toml", "/Cargo.lock", "/rust-toolchain.toml", "/README.md", "/deny.toml", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
+[workspace]
+members = ["route-codegen"]
+
 [[bin]]
 name = "tiss"
 path = "src/main.rs"
@@ -19,6 +22,7 @@ javascript = ["dep:rolldown", "dep:oxc", "dep:oxc_resolver", "dep:rolldown_commo
 css = ["dep:lightningcss"]
 
 [dependencies]
+tisser-codegen = { version = "0.1.0", path = "route-codegen" }
 anyhow = "1"
 base64 = "0.23.1"
 getrandom = "0.4.4"

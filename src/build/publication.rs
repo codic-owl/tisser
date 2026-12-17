@@ -7,12 +7,14 @@ use super::{
 };
 use crate::file_index::Stamp;
 use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
 use std::fs::{File, FileTimes};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
+    time::Instant,
 };
 use tempfile::TempDir;
 use walkdir::WalkDir;
@@ -191,34 +193,40 @@ impl Stage {
         let directory = new_generation(root)?;
         let output = directory.path().join("dist");
         fs::create_dir(&output)?;
-        let mut verified_copies = BTreeMap::new();
-        // Independent files preserve the previous generation even if someone
-        // edits an exported file in place. Copy one file at a time.
+        let mut reused = Vec::new();
+        // Finish creating the directory tree before copying independent files.
         for item in WalkDir::new(previous).min_depth(1) {
             let item = item?;
             let name = relative_name(previous, item.path())?;
-            let target = output.join(&name);
             if item.file_type().is_dir() {
-                fs::create_dir(&target)?;
+                fs::create_dir(output.join(&name))?;
             } else {
                 ensure!(item.file_type().is_file(), "invalid output file type");
                 if !replaced.contains(name.as_str()) {
-                    let expected = verified
-                        .and_then(|entries| entries.get(&name))
-                        .and_then(|entry| entry.output_stamp);
-                    let before = expected.filter(|stamp| Stamp::read(item.path()) == Some(*stamp));
-                    let copied = copy_file(item.path(), &target)?;
-                    if let Some(stamp) = before
-                        && copied == stamp.size
-                        && Stamp::read(item.path()) == Some(stamp)
-                        && let Some(target_stamp) =
-                            Stamp::read(&target).filter(|s| s.size == copied)
-                    {
-                        verified_copies.insert(name, target_stamp);
-                    }
+                    reused.push((name, item.into_path()));
                 }
             }
         }
+        // Only reuse a verified digest when the source stamp is unchanged
+        // across the copy. Individual files in the two generations are separate.
+        let verified_copies = reused
+            .into_par_iter()
+            .map(|(name, source)| -> Result<_> {
+                let target = output.join(&name);
+                let expected = verified
+                    .and_then(|entries| entries.get(&name))
+                    .and_then(|entry| entry.output_stamp);
+                let before = expected.filter(|stamp| Stamp::read(&source) == Some(*stamp));
+                let copied = copy_file(&source, &target)?;
+                let stamp = before
+                    .filter(|stamp| copied == stamp.size && Stamp::read(&source) == Some(*stamp))
+                    .and_then(|_| Stamp::read(&target).filter(|stamp| stamp.size == copied));
+                Ok(stamp.map(|stamp| (name, stamp)))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
         Ok(Self {
             directory,
             output,
@@ -241,10 +249,11 @@ impl Stage {
         Ok(path)
     }
 
-    pub(super) fn verified_copy(&self, path: &str) -> bool {
+    pub(super) fn verified_copy(&self, path: &str) -> Option<Stamp> {
         self.verified_copies
             .get(path)
-            .is_some_and(|stamp| Stamp::read(&self.output.join(path)) == Some(*stamp))
+            .copied()
+            .filter(|stamp| Stamp::read(&self.output.join(path)) == Some(*stamp))
     }
 
     /// Serialize all private build state before the single public switch.
@@ -254,7 +263,9 @@ impl Stage {
         old_output: &Path,
         old: &Manifest,
         next: &Manifest,
+        timings: &mut super::reports::PublicationTimings,
     ) -> Result<PathBuf> {
+        let started = Instant::now();
         write_atomic(
             &self.directory.path().join(MANIFEST_NAME),
             &serde_json::to_vec(next)?,
@@ -288,11 +299,14 @@ impl Stage {
                 .as_encoded_bytes(),
             false,
         )?;
+        timings.manifest = started.elapsed();
+        let started = Instant::now();
         sync_generation(self.directory.path())?;
         if let Some(previous) = &legacy {
             sync_generation(previous.path())?;
         }
         sync_directory(&generations(root))?;
+        timings.sync = started.elapsed();
         if let Some(previous) = &legacy {
             let link = previous.path().join("dist");
             if old.entries.is_empty() && fs::read_dir(&public)?.next().is_none() {
@@ -328,13 +342,21 @@ impl Stage {
 
 /// Flush the complete generation before making it reachable through dist.
 fn sync_generation(directory: &Path) -> Result<()> {
+    let mut files = Vec::new();
+    let mut directories = Vec::new();
     for item in WalkDir::new(directory).contents_first(true) {
         let item = item?;
         if item.file_type().is_file() {
-            File::open(item.path())?.sync_all()?;
+            files.push(item.into_path());
         } else if item.file_type().is_dir() {
-            sync_directory(item.path())?;
+            directories.push(item.into_path());
         }
+    }
+    files
+        .par_iter()
+        .try_for_each(|path| File::open(path)?.sync_all())?;
+    for path in directories {
+        sync_directory(&path)?;
     }
     Ok(())
 }
@@ -357,9 +379,39 @@ fn copy_file(source: &Path, target: &Path) -> Result<u64> {
         "not an ordinary output: {}",
         source.display()
     );
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "sparc", target_arch = "sparc64"))
+    ))]
+    if let Some(copied) = reflink(source, target, &metadata)? {
+        return Ok(copied);
+    }
     let copied = fs::copy(source, target)?;
     File::open(target)?.set_times(FileTimes::new().set_modified(metadata.modified()?))?;
     Ok(copied)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "sparc", target_arch = "sparc64"))
+))]
+fn reflink(source: &Path, target: &Path, metadata: &fs::Metadata) -> Result<Option<u64>> {
+    use rustix::{fs::ioctl_ficlone, io::Errno};
+    let input = File::open(source)?;
+    let output = File::create_new(target)?;
+    match ioctl_ficlone(&output, &input) {
+        Ok(()) => {
+            output.set_permissions(metadata.permissions())?;
+            output.set_times(FileTimes::new().set_modified(metadata.modified()?))?;
+            Ok(Some(output.metadata()?.len()))
+        }
+        Err(Errno::OPNOTSUPP | Errno::XDEV | Errno::NOTTY | Errno::INVAL | Errno::NOSYS) => {
+            drop(output);
+            fs::remove_file(target)?;
+            Ok(None)
+        }
+        Err(error) => Err(error).context("clone reused output"),
+    }
 }
 
 #[cfg(unix)]

@@ -2,163 +2,10 @@
 //!
 //! Call generate() from an application's build.rs, then merge the router
 //! returned by tisser::api_routes!() into the application's Axum router.
-use crate::routing::{RoutePattern, is_route_group};
-use anyhow::{Context, Result, ensure};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::{Path, PathBuf},
-};
-use walkdir::WalkDir;
+use anyhow::{Result, ensure};
+pub(crate) use tisser_codegen::api::{discover, is_json_source};
 
-/// Generate the API route registration module for a Cargo application.
-pub fn generate() -> Result<()> {
-    let root = std::env::var_os("CARGO_MANIFEST_DIR").context("missing CARGO_MANIFEST_DIR")?;
-    let out = std::env::var_os("OUT_DIR").context("missing OUT_DIR")?;
-    let root = Path::new(&root);
-    // Watch the parent even if the first API directory does not exist yet.
-    println!("cargo:rerun-if-changed={}", root.join("app").display());
-    generate_at(root, &Path::new(&out).join("tisser_api.rs"))
-}
-
-/// Generate registrations without requiring Cargo environment variables.
-pub fn generate_at(root: &Path, output: &Path) -> Result<()> {
-    let (files, guards) = discover(root)?;
-    ensure!(
-        guards.is_empty(),
-        "guard.rs requires tisser::app::generate() and tisser::app!(builder)"
-    );
-    fs::write(output, source(&files, &guards, false)?).context("write generated API routes")
-}
-
-pub(crate) fn generate_app_at(root: &Path, out: &Path) -> Result<()> {
-    let (files, guards) = discover(root)?;
-    let legacy = if guards.is_empty() {
-        source(&files, &guards, false)?
-    } else {
-        "{ compile_error!(\"guard.rs requires tisser::app!(builder), not api_routes!()\"); }\n"
-            .into()
-    };
-    fs::write(out.join("tisser_api.rs"), legacy)?;
-    fs::write(
-        out.join("tisser_app_api.rs"),
-        source(&files, &guards, true)?,
-    )
-    .context("write guarded API registrations")
-}
-
-pub(crate) type ApiFiles = Vec<(PathBuf, RoutePattern)>;
-
-pub(crate) fn is_json_source(path: &str) -> bool {
-    let Some(folder) = path.strip_suffix("/response.json") else {
-        return false;
-    };
-    let mut parts = folder.split('/');
-    parts.find(|part| !is_route_group(part)) == Some("api")
-        && !folder.split('/').any(|part| part.starts_with(['_', '.']))
-}
-
-pub(crate) fn discover(root: &Path) -> Result<(ApiFiles, BTreeSet<String>)> {
-    let root = root.canonicalize()?;
-    let api = root.join("app");
-    let mut files = Vec::new();
-    let mut guards = BTreeSet::new();
-    if api.exists() {
-        ensure!(api.is_dir(), "app must be a directory");
-        for entry in WalkDir::new(&api).sort_by_file_name() {
-            let entry = entry?;
-            ensure!(
-                !entry.file_type().is_symlink(),
-                "symlink in app: {}",
-                entry.path().display()
-            );
-            if entry.file_type().is_file() && entry.file_name() == "guard.rs" {
-                let relative = crate::build::relative_name(&api, entry.path())?;
-                if let Some(scope) = crate::guard::scope_for_file(&relative) {
-                    RoutePattern::parse(scope)?;
-                    guards.insert(scope.to_owned());
-                }
-            }
-            if entry.file_type().is_file() && entry.file_name() == "route.rs" {
-                let parent = entry.path().parent().context("API route parent")?;
-                let relative = parent.strip_prefix(root.join("app"))?;
-                let parts = relative
-                    .components()
-                    .map(|s| {
-                        s.as_os_str()
-                            .to_str()
-                            .context("API route path must be UTF-8")
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                if parts
-                    .iter()
-                    .any(|s| s.starts_with('_') || s.starts_with('.'))
-                {
-                    continue;
-                }
-                if parts.iter().find(|part| !is_route_group(part)).copied() != Some("api") {
-                    continue;
-                }
-                let pattern = RoutePattern::parse(&parts.join("/"))?;
-                files.push((entry.path().to_owned(), pattern));
-            }
-        }
-    }
-    Ok((files, guards))
-}
-
-fn source(
-    files: &[(PathBuf, RoutePattern)],
-    guards: &BTreeSet<String>,
-    with_builder: bool,
-) -> Result<String> {
-    let mut registrations = BTreeMap::new();
-    let mut shapes = BTreeSet::new();
-    let mut result = String::from("{\n");
-    for (index, (path, pattern)) in files.iter().enumerate() {
-        let path = path.to_str().context("API source path must be UTF-8")?;
-        result.push_str(&format!("#[path = {path:?}] mod __tisser_api_{index};\n"));
-        for (route, shape) in pattern.axum_paths() {
-            ensure!(shapes.insert(shape.clone()), "ambiguous API route: {route}");
-            registrations.insert(route, index);
-        }
-    }
-    if with_builder {
-        let guarded = files.iter().any(|(_, pattern)| {
-            guards
-                .iter()
-                .any(|scope| crate::guard::contains(scope, pattern.name()))
-        });
-        let name = if guarded { "builder" } else { "_builder" };
-        result.push_str(&format!("|{name}: &::tisser::build::Builder| {{\n"));
-    }
-    result.push_str("::tisser::axum::Router::new()\n");
-    for (route, index) in registrations {
-        let pattern = files[index].1.name();
-        if with_builder
-            && guards
-                .iter()
-                .any(|scope| crate::guard::contains(scope, pattern))
-        {
-            result.push_str(&format!(
-                ".route({route:?}, builder.guard_api({pattern:?}, __tisser_api_{index}::route()))\n"
-            ));
-        } else if with_builder {
-            result.push_str(&format!(
-                ".route({route:?}, ::tisser::api::with_static_json({pattern:?}, __tisser_api_{index}::route()))\n"
-            ));
-        } else {
-            result.push_str(&format!(
-                ".route({route:?}, __tisser_api_{index}::route())\n"
-            ));
-        }
-    }
-    if with_builder {
-        result.push_str("}\n");
-    }
-    result.push_str("}\n");
-    Ok(result)
-}
+pub use tisser_codegen::api::{generate, generate_at, generate_ungrouped};
 
 /// Prefer a published JSON artifact for the GET/HEAD of its own compiled route.
 #[doc(hidden)]
@@ -310,6 +157,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
     #[test]
     fn discovers_static_and_parameterized_routes_and_rejects_aliases() {
         let dir = tempfile::tempdir().unwrap();

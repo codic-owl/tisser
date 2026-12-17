@@ -80,6 +80,14 @@ pub struct BuildTimings {
     pub publish: Duration,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct PublicationTimings {
+    pub stage: Duration,
+    pub verify: Duration,
+    pub manifest: Duration,
+    pub sync: Duration,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CollectionCounts {
     pub indexed: usize,
@@ -111,6 +119,7 @@ pub struct BuildReport {
     pub runtime_images_removed: usize,
     pub elapsed: Duration,
     pub timings: BuildTimings,
+    pub publication: Option<PublicationTimings>,
     pub rebuild_reasons: BTreeMap<RebuildReason, usize>,
     pub collections: CollectionCounts,
     pub checked_pages: usize,
@@ -240,6 +249,13 @@ impl std::fmt::Display for BuildReport {
                 self.collections.index_queries,
                 self.collections.load_batches,
                 self.collections.retries
+            )?;
+        }
+        if let Some(timing) = &self.publication {
+            writeln!(
+                f,
+                "Publication staging {:.2?}, verification {:.2?}, manifest {:.2?}, sync {:.2?}",
+                timing.stage, timing.verify, timing.manifest, timing.sync
             )?;
         }
         write!(

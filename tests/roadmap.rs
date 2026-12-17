@@ -420,7 +420,7 @@ fn cli_init_flags_override_toml_and_starters_build() {
     );
     assert!(api.join("src/data.rs").exists() && api.join("app/api/status/route.rs").exists());
     assert!(read(&api, "AGENTS.md").contains("cargo test"));
-    assert!(read(&api, "build.rs").contains("tisser::app::generate()"));
+    assert!(read(&api, "build.rs").contains("tisser_codegen::app::generate()"));
     assert!(read(&api, "src/main.rs").contains("tisser::app!(builder)"));
     assert_eq!(
         read(&api, "docs/tisser-agent-guide.md"),
@@ -433,6 +433,10 @@ fn cli_init_flags_override_toml_and_starters_build() {
     let manifest = read(&api, "Cargo.toml");
     assert!(manifest.contains("diesel-async") && manifest.contains("[package.metadata.tisser]"));
     assert!(manifest.contains("~2.4.1") && manifest.contains("0.10.1"));
+    let manifest: toml::Value = toml::from_str(&manifest).unwrap();
+    let build = manifest["build-dependencies"].as_table().unwrap();
+    assert!(build.contains_key("tisser-codegen") && !build.contains_key("tisser"));
+    assert!(read(&api, "Dockerfile").contains("COPY --from=tisser [\"/route-codegen/\","));
 }
 
 #[test]

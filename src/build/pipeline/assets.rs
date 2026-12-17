@@ -122,9 +122,14 @@ impl PreparedAssets {
         }
         for (logical, info) in css_graph.catalog() {
             ensure!(
-                asset_catalog.insert(logical.clone(), info).is_none(),
+                !asset_catalog.contains_key(&logical),
                 "CSS entry conflicts with public asset: {logical}"
             );
+            // The logical output is published below. Omitting its fingerprint
+            // lets referring HTML be reused when only its contents change.
+            if !config.css.stable_urls.contains(&logical) {
+                asset_catalog.insert(logical, info);
+            }
         }
         let asset_catalog = Arc::new(asset_catalog);
         for artifact in css_artifacts {

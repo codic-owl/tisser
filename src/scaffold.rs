@@ -237,6 +237,18 @@ fn add_backend(files: &mut ProjectFiles, options: &InitOptions) -> Result<()> {
             .to_owned(),
     )
     .to_string();
+    let codegen_path = path.join("route-codegen");
+    let codegen = if codegen_path.join("Cargo.toml").is_file() {
+        let path = toml::Value::String(
+            codegen_path
+                .to_str()
+                .context("codegen path must be UTF-8")?
+                .to_owned(),
+        );
+        format!("{{ path = {path} }}")
+    } else {
+        toml::Value::String(tisser_codegen::VERSION.to_owned()).to_string()
+    };
     let features = if options.native_javascript {
         ", features = [\"javascript\"]"
     } else {
@@ -259,7 +271,7 @@ anyhow = "1"
 tokio = {{ version = "1", features = ["macros", "rt-multi-thread"] }}
 {}
 [build-dependencies]
-tisser = {{ path = {quoted} }}
+tisser-codegen = {codegen}
 
 [profile.dev]
 debug = "line-tables-only"
@@ -277,7 +289,7 @@ overflow-checks = true
     files.insert("Cargo.toml", manifest);
     files.insert(
         "build.rs",
-        "fn main() {\n    tisser::app::generate().expect(\"generate app registrations\");\n}\n",
+        "fn main() {\n    tisser_codegen::app::generate().expect(\"generate app registrations\");\n}\n",
     );
     let (module, configure, router) = match (options.orm, options.starter) {
         (Orm::None, _) => ("", "", ""),
@@ -389,6 +401,7 @@ fn add_docker(files: &mut ProjectFiles, options: &InitOptions) -> Result<()> {
         "LICENSE-APACHE",
         "deny.toml",
         "src/",
+        "route-codegen/",
         "public/vendor/",
     ] {
         let source = serde_json::to_string(&format!("/{item}"))?;

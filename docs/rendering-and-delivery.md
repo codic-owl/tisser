@@ -7,7 +7,7 @@ implicit remotely callable Rust functions are introduced.
 
 ## Request-time data next to the route
 
-A compiled native app using `tisser::app::generate()` and `tisser::app!(builder)`
+A compiled native app using `tisser_codegen::app::generate()` and `tisser::app!(builder)`
 can place one `data.rs` in an HTML route directory:
 
 ```rust

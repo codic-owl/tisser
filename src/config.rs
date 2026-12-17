@@ -130,6 +130,7 @@ pub struct ImageOverride {
     pub png_compression: Option<PngCompression>,
     pub webp_lossy: Option<bool>,
     pub placeholder: Option<bool>,
+    pub placeholder_format: Option<ImageFormat>,
     pub max_pixels: Option<u64>,
     pub max_source_bytes: Option<usize>,
 }
@@ -161,6 +162,7 @@ pub struct ImageConfig {
     pub png_compression: PngCompression,
     pub webp_lossy: bool,
     pub placeholder: bool,
+    pub placeholder_format: ImageFormat,
     pub sources: Vec<String>,
     pub max_pixels: u64,
     pub max_source_bytes: usize,
@@ -187,6 +189,7 @@ impl Default for ImageConfig {
             png_compression: PngCompression::Default,
             webp_lossy: false,
             placeholder: false,
+            placeholder_format: ImageFormat::Webp,
             sources: Vec::new(),
             max_pixels: 40_000_000,
             max_source_bytes: 50 * 1024 * 1024,
@@ -206,6 +209,7 @@ pub(crate) struct EffectiveImage {
     pub png_compression: PngCompression,
     pub webp_lossy: bool,
     pub placeholder: bool,
+    pub placeholder_format: ImageFormat,
     pub max_pixels: u64,
     pub max_source_bytes: usize,
 }
@@ -229,6 +233,13 @@ impl EffectiveImage {
         ensure!(
             (1..=100).contains(&self.quality) && (1..=10).contains(&self.avif_speed),
             "invalid image quality or AVIF speed"
+        );
+        ensure!(
+            matches!(
+                self.placeholder_format,
+                ImageFormat::Webp | ImageFormat::Jpeg
+            ),
+            "image placeholder_format must be webp or jpeg"
         );
         ensure!(
             (1..=100_000_000).contains(&self.max_pixels)
@@ -263,6 +274,7 @@ impl ImageConfig {
             png_compression: o.png_compression.unwrap_or(self.png_compression),
             webp_lossy: o.webp_lossy.unwrap_or(self.webp_lossy),
             placeholder: o.placeholder.unwrap_or(self.placeholder),
+            placeholder_format: o.placeholder_format.unwrap_or(self.placeholder_format),
             max_pixels: o.max_pixels.unwrap_or(self.max_pixels),
             max_source_bytes: o.max_source_bytes.unwrap_or(self.max_source_bytes),
         }

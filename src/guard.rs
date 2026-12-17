@@ -31,25 +31,7 @@ pub(crate) type Hook =
 pub(crate) type Registry = BTreeMap<String, Arc<Hook>>;
 pub(crate) type Chain = Vec<Arc<Hook>>;
 
-/// A guard always scopes to the physical app folder, not a raw URL prefix.
-pub(crate) fn scope_for_file(path: &str) -> Option<&str> {
-    let scope = if path == "guard.rs" {
-        ""
-    } else {
-        path.strip_suffix("/guard.rs")?
-    };
-    (!scope
-        .split('/')
-        .any(|part| part.starts_with('_') || part.starts_with('.')))
-    .then_some(scope)
-}
-pub(crate) fn contains(scope: &str, pattern: &str) -> bool {
-    scope.is_empty()
-        || scope == pattern
-        || pattern
-            .strip_prefix(scope)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
+use tisser_codegen::guards::{contains, scope_for_file};
 pub(crate) fn scopes(files: &[String]) -> Result<BTreeSet<String>> {
     files
         .iter()

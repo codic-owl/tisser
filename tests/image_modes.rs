@@ -473,6 +473,49 @@ fn blurred_placeholders_are_independent_prebuilt_and_removed_when_disabled() {
 }
 
 #[test]
+fn jpeg_placeholder_has_separate_bytes_and_stylesheet_from_the_responsive_variant() {
+    let t = fixture();
+    let p = t.path();
+    write(
+        p,
+        "tisser.toml",
+        "[images]\nenabled=true\nwidths=[16,32]\nprebuild_widths=[16]\nformats=['jpeg']\nplaceholder=true\nplaceholder_format='jpeg'\n",
+    );
+    let b = Builder::new(p);
+    b.build(BuildMode::Incremental).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(p.join(".next-rust/manifest.json")).unwrap()).unwrap();
+    let image = &manifest["image_catalog"]["a.png"];
+    let preview = &image["placeholder"];
+    let path = preview["path"].as_str().unwrap();
+    let responsive = image["variants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|variant| variant["width"] == preview["width"])
+        .unwrap();
+    let responsive_path = responsive["path"].as_str().unwrap();
+    assert_eq!(preview["height"], responsive["height"]);
+    assert!(path.ends_with(".jpg"));
+    assert_ne!(path, responsive_path);
+    let preview_bytes = fs::read(p.join("dist").join(path)).unwrap();
+    let responsive_bytes = fs::read(p.join("dist").join(responsive_path)).unwrap();
+    assert_eq!(
+        image::guess_format(&preview_bytes).unwrap(),
+        image::ImageFormat::Jpeg
+    );
+    assert_ne!(preview_bytes, responsive_bytes);
+    let css = Path::new(path).with_extension("css");
+    let html = fs::read_to_string(p.join("dist/index.html")).unwrap();
+    assert!(html.contains(css.to_str().unwrap()));
+    assert!(
+        fs::read_to_string(p.join("dist").join(css))
+            .unwrap()
+            .contains(path)
+    );
+}
+
+#[test]
 fn gif_placeholders_preserve_animation_and_transparency() {
     use gif::{DisposalMethod, Frame};
     use std::borrow::Cow;

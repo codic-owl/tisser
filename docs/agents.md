@@ -143,7 +143,7 @@ application middleware/handlers, not in the rendering directive. Noindex,
 SSR and a hidden route are not access controls. Never put per-user secrets
 in static data or public ISR cache entries.
 
-**Native application:** new scaffolds call `tisser::app::generate()` in
+**Native application:** new scaffolds call `tisser_codegen::app::generate()` in
 build.rs and `let (builder, router) = tisser::app!(builder);` before
 `tisser::cli::backend(builder, router)`. Colocate dynamic static providers
 as `params.rs` exporting `pub fn params() -> anyhow::Result<Vec<tisser::serde_json::Value>>`

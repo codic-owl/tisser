@@ -33,6 +33,7 @@ mod lossy;
 pub(crate) use lossy::version as lossy_webp_version;
 
 const SOURCE_METADATA_VERSION: u32 = 2;
+const JPEG_PLACEHOLDER_QUALITY: u8 = 50;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ImageInfo {
@@ -132,7 +133,12 @@ impl ImageVariant {
                 } else {
                     resized.to_rgb8()
                 };
-                JpegEncoder::new_with_quality(&mut bytes, self.generation.quality).write_image(
+                let quality = if self.info.placeholder {
+                    JPEG_PLACEHOLDER_QUALITY
+                } else {
+                    self.generation.quality
+                };
+                JpegEncoder::new_with_quality(&mut bytes, quality).write_image(
                     rgb.as_raw(),
                     w,
                     h,
@@ -245,6 +251,12 @@ pub(crate) fn configuration_key(settings: &EffectiveImage) -> String {
     let widths: BTreeSet<_> = settings.widths.iter().copied().collect();
     let prebuilt: BTreeSet<_> = settings.prebuild_widths.iter().copied().collect();
     let formats: BTreeSet<_> = settings.formats.iter().copied().collect();
+    // Preserve existing configuration keys for the default preview policy.
+    let placeholder = if settings.placeholder && settings.placeholder_format != ImageFormat::Webp {
+        serde_json::json!([true, settings.placeholder_format])
+    } else {
+        serde_json::Value::Bool(settings.placeholder)
+    };
     digest(
         &serde_json::to_vec(&(
             settings.mode,
@@ -256,7 +268,7 @@ pub(crate) fn configuration_key(settings: &EffectiveImage) -> String {
             settings.avif_speed,
             settings.png_compression,
             settings.webp_lossy,
-            settings.placeholder,
+            placeholder,
             settings.max_pixels,
             settings.max_source_bytes,
         ))
@@ -274,6 +286,9 @@ fn variant_key(
 ) -> Result<String> {
     let parameters = match format {
         ImageFormat::Avif => serde_json::json!([generation.quality, generation.speed]),
+        ImageFormat::Jpeg if placeholder => {
+            serde_json::json!(["tiny-blur", 1.2, JPEG_PLACEHOLDER_QUALITY])
+        }
         ImageFormat::Jpeg => serde_json::json!([generation.quality, "white-composite"]),
         ImageFormat::Png => serde_json::json!(generation.png_compression),
         ImageFormat::Webp if placeholder => serde_json::json!(["tiny-blur", 1.2]),
@@ -544,12 +559,13 @@ pub(crate) fn prepare(
                     .max(1) as u32
             };
             let (w, h) = (scale(width), scale(height));
-            let key = variant_key(&source_hash, w, h, ImageFormat::Webp, &generation, true)?;
+            let format = settings.placeholder_format;
+            let key = variant_key(&source_hash, w, h, format, &generation, true)?;
             let variant = VariantInfo {
                 width: w,
                 height: h,
-                format: ImageFormat::Webp,
-                path: format!("_next-rust/images/{key}.webp"),
+                format,
+                path: format!("_next-rust/images/{key}.{}", format.extension()),
                 deferred: false,
                 placeholder: true,
             };
@@ -584,7 +600,7 @@ pub(crate) fn prepare(
 
 fn placeholder_style(info: &ImageInfo) -> Option<(String, String)> {
     let placeholder = info.placeholder.as_ref()?;
-    let stem = placeholder.path.strip_suffix(".webp")?;
+    let (stem, _) = placeholder.path.rsplit_once('.')?;
     let hash = stem.rsplit('/').next()?;
     Some((format!("tiss-blur-{hash}"), format!("{stem}.css")))
 }

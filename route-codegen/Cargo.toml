@@ -1,0 +1,13 @@
+[package]
+name = "tisser-codegen"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Build-time route registration for Tisser applications"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1.8"
+serde_json = "1"
+walkdir = "3.1.0"

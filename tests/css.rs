@@ -1,6 +1,15 @@
 #![cfg(feature = "css")]
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{HeaderValue, Request, StatusCode, header},
+};
 use std::{fs, path::Path};
-use tisser::build::{BuildMode, Builder};
+use tisser::{
+    build::{BuildMode, Builder},
+    server::with_site,
+};
+use tower::ServiceExt;
 fn write(root: &Path, name: &str, value: &str) {
     let p = root.join(name);
     fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -27,6 +36,105 @@ safari = "13.1"
 "assets/main.css" = "main.css"
 "other.css" = "other.css"
 "#;
+
+#[tokio::test]
+async fn stable_css_revalidates_without_rebuilding_referring_html() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let config = r#"
+[cache]
+enabled = true
+[compression]
+enabled = true
+[css]
+enabled = true
+source_dir = "public"
+[css.entries]
+"main.css" = "main.css"
+"other.css" = "other.css"
+"#;
+    write(root, "tisser.toml", config);
+    write(
+        root,
+        "app/page.html",
+        r#"<link rel="stylesheet" href="/main.css">"#,
+    );
+    write(
+        root,
+        "app/other/page.html",
+        r#"<link rel="stylesheet" href="/other.css">"#,
+    );
+    let css = |color| {
+        format!(
+            ".main {{ --theme: {color}; --sample: '{}'; }}",
+            "repeat".repeat(100)
+        )
+    };
+    write(root, "public/main.css", &css("red"));
+    write(root, "public/other.css", ".other { color: green; }");
+
+    let builder = Builder::new(root);
+    builder.build(BuildMode::Incremental).unwrap();
+    assert!(url(root, "index.html").starts_with("/main.__nr_"));
+    let other_url = url(root, "other/index.html");
+    assert!(other_url.starts_with("/other.__nr_"));
+
+    let stable_config =
+        config.replace("[css.entries]", "stable_urls = ['main.css']\n[css.entries]");
+    write(root, "tisser.toml", &stable_config);
+    let switched = builder.build(BuildMode::Incremental).unwrap();
+    assert_eq!(switched.pages.built, 1);
+    assert_eq!(switched.css_compiled, 0);
+    assert_eq!(url(root, "index.html"), "/main.css");
+    let page = output(root, "index.html");
+    let read_sidecar = |ext| fs::read(root.join("dist").join(format!("main.css.{ext}"))).unwrap();
+    let old_gzip = read_sidecar("gz");
+    let old_brotli = read_sidecar("br");
+
+    let app = with_site(Router::new(), builder.clone());
+    let get = |path: &str, etag: Option<&HeaderValue>| {
+        let mut request = Request::builder().uri(path);
+        if let Some(tag) = etag {
+            request = request.header(header::IF_NONE_MATCH, tag);
+        }
+        app.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+    let original = get("/main.css", None).await.unwrap();
+    assert_eq!(original.status(), StatusCode::OK);
+    assert_eq!(
+        original.headers()[header::CACHE_CONTROL],
+        "public, max-age=0, must-revalidate"
+    );
+    let old_etag = original.headers()[header::ETAG].clone();
+
+    write(root, "public/main.css", &css("blue"));
+    let changed = builder.build(BuildMode::Incremental).unwrap();
+    assert_eq!((changed.pages.built, changed.pages.reused), (0, 2));
+    assert_eq!(changed.css_compiled, 1);
+    assert_eq!(output(root, "index.html"), page);
+    assert_eq!(url(root, "other/index.html"), other_url);
+    assert_ne!(read_sidecar("gz"), old_gzip);
+    assert_ne!(read_sidecar("br"), old_brotli);
+
+    let updated = get("/main.css", Some(&old_etag)).await.unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+    let new_etag = updated.headers()[header::ETAG].clone();
+    assert_ne!(new_etag, old_etag);
+    let body = to_bytes(updated.into_body(), 16_384).await.unwrap();
+    assert_eq!(body.as_ref(), output(root, "main.css").as_bytes());
+    assert!(String::from_utf8_lossy(&body).contains("blue"));
+    assert_eq!(
+        get("/main.css", Some(&new_etag)).await.unwrap().status(),
+        StatusCode::NOT_MODIFIED
+    );
+
+    write(root, "tisser.toml", config);
+    assert_eq!(
+        builder.build(BuildMode::Incremental).unwrap().pages.built,
+        1
+    );
+    assert!(url(root, "index.html").starts_with("/main.__nr_"));
+}
 
 #[test]
 fn background_previews_are_explicit_and_track_only_their_image_dependencies() {

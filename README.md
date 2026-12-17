@@ -32,7 +32,7 @@ you need more detail.
 
 Requires Rust 1.100 or newer. Tisser and generated native projects pin Rust 1.100.1 in `rust-toolchain.toml`, including when the optional native JavaScript/TypeScript compiler is enabled. No Node.js installation is needed for the native compilers. Optional project-local tooling such as Tailwind, TypeScript type-checking and package installation requires npm or Bun.
 
-The framework can be installed as an independent CLI from this source checkout (or the extracted Cargo package):
+You can install the CLI from a source checkout.
 
 ```bash
 cargo install --path . --locked
@@ -45,7 +45,21 @@ tiss dev
 tiss build               # generate dist/ for static hosting
 ```
 
-Initialization refuses to overwrite a nonempty directory. All site settings are optional; new sites enable native CSS, local image optimization, per-file caching and browser security defaults. The package includes the framework library, executable, and optional local HTMX starter without the demonstration site or its generated outputs. To make a local Cargo source archive, run `cargo package --allow-dirty`. This project has not been published to a package registry.
+Initialization refuses to overwrite a nonempty directory. All site settings are optional; new sites enable native CSS, local image optimization, per-file caching and browser security defaults. The package includes the framework library, executable, and optional local HTMX starter without the demonstration site or its generated outputs.
+
+Run `cargo package --workspace --allow-dirty` to create source archives for Tisser and its code generator. Since the crates are unpublished, extract both archives and restore the workspace before installing from them.
+
+```bash
+# From target/package after packaging version 0.1.0
+tar -xzf tisser-0.1.0.crate
+tar -xzf tisser-codegen-0.1.0.crate
+mv tisser-codegen-0.1.0 tisser-0.1.0/route-codegen
+cd tisser-0.1.0
+cp Cargo.toml.orig Cargo.toml
+cp route-codegen/Cargo.toml.orig route-codegen/Cargo.toml
+cargo update -p tisser-codegen
+cargo install --path . --locked
+```
 
 To run the repository demonstration site directly:
 
@@ -213,6 +227,7 @@ formats = ["webp", "avif"] # also jpeg, png
 quality = 80 # JPEG/AVIF and optional lossy WebP
 webp_lossy = false # opt in to cwebp
 placeholder = false # optional tiny blurred preview
+placeholder_format = "webp" # use "jpeg" for a quality-50 JPEG preview
 png_compression = "default"
 
 [images.overrides."images/logo.png"]
@@ -297,7 +312,7 @@ Cargo compilation or request-time rendering. Records include each route
 parameter and the template's data fields. A page and static fragment in the
 same directory share the result. An empty vector enumerates no routes.
 
-New backend starters call `tisser::app::generate()` from `build.rs` and
+New backend starters call `tisser_codegen::app::generate()` from `build.rs` and
 register all discovered files with:
 
 ```rust
@@ -508,12 +523,14 @@ preserves the legacy lookup endpoint in build-time mode.
 ### Blurred previews and image formats
 
 Set `placeholder = true` in `[images]` or `[images.overrides."hero.jpg"]`
-to generate a tiny (up to 16 pixels on its longest side), blurred WebP and a
-content-addressed external stylesheet. The actual image and responsive
+to generate a tiny blurred preview up to 16 pixels on its longest side and a
+content-addressed external stylesheet. The default format is WebP. Set
+`placeholder_format = "jpeg"` in the same section for a quality-50 JPEG preview.
+The actual image and responsive
 sources remain ordinary HTML and work without JavaScript. Previews are always
 prebuilt, even with hybrid/on-demand variants. GIFs whose displayed frames
 are provably opaque can use a blurred first-frame preview, including animated
-GIFs. The original animation is served unchanged; only the preview is WebP.
+GIFs. The original animation is served unchanged alongside the preview.
 GIFs with potentially transparent canvases, other animated sources, and
 transparent stills retain their original fallback without a misleading preview
 showing through. Preview files
@@ -657,7 +674,7 @@ app/
     api/profile/route.rs
 ```
 
-The generated native application calls `tisser::app::generate()` and
+The generated native application calls `tisser_codegen::app::generate()` and
 `tisser::app!(builder)`, just as for colocated params. A guard exports
 `pub async fn guard(request: tisser::guard::Request) -> tisser::guard::Decision`.
 It returns `Decision::Allow` explicitly, or
@@ -974,7 +991,7 @@ cd my-site
 cargo run
 ```
 
-The starter uses the framework as a dependency and build-dependency, calls `tisser::app::generate()` from `build.rs`, and initializes the configured builder and automatically discovered router with `let (builder, router) = tisser::app!(builder);`. The older `tisser::api::generate()` and `tisser::api_routes!()` remain supported for API-only registration. Each file exports a method router. Example `app/api/status/route.rs`:
+The starter uses Tisser at runtime and the lightweight `tisser-codegen` crate in `[build-dependencies]`. It calls `tisser_codegen::app::generate()` from `build.rs` and initializes the configured builder and automatically discovered router with `let (builder, router) = tisser::app!(builder);`. The older `tisser::api::generate()` and `tisser::api_routes!()` remain supported for API-only registration. Each file exports a method router. Example `app/api/status/route.rs`:
 
 ```rust
 use tisser::axum::{Json, routing::{get, MethodRouter}};
@@ -1176,6 +1193,16 @@ and a content-hashed version are published, integrated with HTTP caching and
 optional Brotli/gzip. Existing immutable asset retention applies. A missing
 or invalid import fails the build before publication. CSS imports are for
 ordinary CSS; CSS Modules, Sass and Tailwind processing are separate concerns.
+
+By default, Tisser links to the content-hashed URL for each compiled stylesheet.
+Set `stable_urls = ["assets/site.css"]` in `[css]` to keep that URL as
+`/assets/site.css` while `admin.css` stays hashed. List output names from
+`[css.entries]`.
+The first build switches existing links to the logical URL. Later stylesheet
+edits reuse the referring pages and publish the updated CSS and enabled
+compression sidecars. With `[cache] enabled = true` and the default
+`unversioned_max_age = 0`, Tisser serves the stable URL with an ETag that
+browsers can revalidate on requests.
 
 Set `[htmx] mode = "auto"` to inject the local, content-addressed HTMX runtime
 only on full pages containing actual HTMX attributes (including those in

@@ -45,6 +45,8 @@ pub(super) fn engine_revision(root: &Path, revision: Option<&str>) -> Result<Str
     for source in include!(concat!(env!("OUT_DIR"), "/renderer_sources.rs")) {
         hasher.update(source);
     }
+    hasher.update(tisser_codegen::routing::SOURCE);
+    hasher.update(tisser_codegen::guards::SOURCE);
     hasher.update(htmx::SCRIPT);
     hasher.update(include_bytes!("../../Cargo.lock"));
     hasher.update(b"\0application-lock\0");

@@ -23,7 +23,7 @@ tiss dev
 The first startup compiles the Rust application. Visit
 **http://127.0.0.1:3000/api/status**; it returns the JSON string `"ok"`.
 The generated `Cargo.toml` depends on Tisser; `build.rs` calls
-`tisser::app::generate()` to discover application registrations. The
+`tisser_codegen::app::generate()` to discover application registrations. The
 generated main uses `tisser::app!(builder)` for the configured builder and
 API router. The CLI recognizes the backend metadata in Cargo.toml,
 compiles the application and delegates its commands. Use `tiss dev` to
