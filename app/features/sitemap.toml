@@ -1,0 +1,4 @@
+# Page-local sitemap policy, independent of the HTML renderer.
+include = true
+initial_last_modified = "2026-12-07"
+# images = ["/demo/banner.png"] # override auto image discovery if desired

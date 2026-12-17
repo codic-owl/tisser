@@ -1,0 +1,66 @@
+# Safe default: a page is excluded unless explicitly opted in.
+# "opt-out" lists all eligible generated pages unless explicitly excluded.
+mode = "opt-in"
+
+# Preserve the existing public demo routes by explicitly selecting them.
+# /features/ opts in through app/features/sitemap.toml instead.
+include = [
+  "/",
+  "/about/",
+  "/catalog/",
+  "/catalog/cedar/",
+  "/catalog/fern/",
+  "/guide/",
+  "/guide/routing/",
+  "/guide/routing/parameters/",
+]
+
+# Global exclusion wins within this file; local page policy can override it (build warning).
+# Exact paths; /about and /about/ are equivalent for selection.
+exclude = []
+
+# Known initial content dates of these demo pages (created 2026-12-07).
+# A seed fills unknown history once; future content changes update it automatically.
+# Use last_modified instead for an explicit override, not a seed.
+[[pages]]
+path = "/"
+initial_last_modified = "2026-12-07"
+
+[[pages]]
+path = "/about/"
+initial_last_modified = "2026-12-07"
+
+[[pages]]
+path = "/catalog/"
+initial_last_modified = "2026-12-07"
+
+[[pages]]
+path = "/catalog/cedar/"
+initial_last_modified = "2026-12-07"
+
+[[pages]]
+path = "/catalog/fern/"
+initial_last_modified = "2026-12-07"
+
+[[pages]]
+path = "/guide/"
+initial_last_modified = "2026-12-07"
+
+[[pages]]
+path = "/guide/routing/"
+initial_last_modified = "2026-12-07"
+
+[[pages]]
+path = "/guide/routing/parameters/"
+initial_last_modified = "2026-12-07"
+
+# A non-file/public runtime route can be added explicitly, without inventing a page:
+# [[pages]]
+# path = "/custom-public-route/"
+# manual = true
+# include = true
+# last_modified = "2026-12-07"
+# images = ["/demo/banner.png"]
+# alternates = { en = "/custom-public-route/", es = "/es/custom-public-route/" }
+# priority = 0.7
+# changefreq = "weekly"

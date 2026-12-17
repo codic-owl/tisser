@@ -1,0 +1,19 @@
+<section class="hero">
+  <p class="eyebrow">A Rust-first web framework</p>
+  <h1>Build once.<br><span>Rebuild only what changes.</span></h1>
+  <p class="lede">File-based routing, incremental static generation, and the power of hypermedia. Never ship a JavaScript application when HTML will do.</p>
+  <div class="actions">
+    <a class="button primary" href="/about/">Explore the framework</a>
+    <a class="button" href="/catalog/">See generated routes →</a>
+  </div>
+</section>
+<section class="features" aria-label="Framework features">
+  <article><span class="number">01</span><h2>Native Rust</h2><p>Axum serves the outputs of our independent Rust rendering engine.</p></article>
+  <article><span class="number">02</span><h2>Incremental by design</h2><p>Content-addressed templates, layouts, and data. Unchanged pages stay untouched.</p></article>
+  <article><span class="number">03</span><h2>HTML first</h2><p>MiniJinja and HTMX for everyday interactions. React remains optional.</p></article>
+</section>
+<section class="playground">
+  <div><p class="eyebrow">Try it live</p><h2>A static HTMX interaction</h2><p>This button fetches a prebuilt fragment. No API, React, or JavaScript build step required.</p></div>
+  <button class="button primary" hx-get="/fragments/welcome/fragment.html" hx-target="#welcome-result" hx-swap="innerHTML">Fetch HTML fragment</button>
+  <div id="welcome-result" class="result" aria-live="polite">Waiting for a request…</div>
+</section>

@@ -1,0 +1,12 @@
+<section class="hero compact">
+  <p class="eyebrow">Optional framework capabilities</p>
+  <h1>Configure your site.</h1>
+  <p class="lede">The image below uses the Rust image helper. Switch on <code>images.enabled</code> in <code>tisser.toml</code> to generate responsive WebP and AVIF variants. The original image works with the feature disabled.</p>
+  {{ image('/demo/banner.png', 'Abstract orange and charcoal landscape', sizes='(max-width: 700px) 100vw, 700px', width=960, height=360, class='demo-image', priority=true) }}
+  <p>Enable <code>prefetch.enabled</code> to prefetch these links on hover or focus. Enable sitemap and metadata generation with your own site origin.</p>
+  <div class="actions">
+    <a class="button primary" href="/guide/" data-prefetch>Try path parameters</a>
+    <a class="button" href="/about/" data-prefetch>About the framework</a>
+    <a class="button" href="/catalog/" data-prefetch>Catalog</a>
+  </div>
+</section>

@@ -1,0 +1,15 @@
+{
+  "name": "next-rust-react-island-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild react-counter.jsx --bundle --minify --format=esm --outfile=../public/assets/react-counter.js"
+  },
+  "dependencies": {
+    "react": "19.2.8",
+    "react-dom": "19.2.8"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.0"
+  }
+}

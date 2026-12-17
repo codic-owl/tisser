@@ -1,0 +1,12 @@
+<section class="hero compact">
+  <p class="eyebrow">Optional React island</p>
+  <h1>React inside Rust-rendered HTML.</h1>
+  <p class="lede">The document and navigation are static HTML. Only this counter has client-side state.</p>
+  <div id="react-counter">The interactive counter needs the optional React bundle.</div>
+</section>
+<section class="playground">
+  <h2>HTMX and React on one page</h2>
+  <button class="button" hx-get="/fragments/welcome/fragment.html" hx-target="#react-htmx-result">Fetch HTML fragment</button>
+  <div class="result" id="react-htmx-result" aria-live="polite">Waiting for a request…</div>
+</section>
+<script type="module" src="/assets/react-counter.js"></script>

@@ -1,0 +1,436 @@
+//! The public dist link is the commit point for a complete generation.
+//! Its sibling manifest belongs to the same generation and is never served.
+use super::{
+    MANIFEST_NAME,
+    filesystem::{ensure_directory, reject_symlink, relative_name, write_atomic},
+    manifest::{Entry, Manifest},
+};
+use crate::file_index::Stamp;
+use anyhow::{Context, Result, ensure};
+use std::fs::{File, FileTimes};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
+use tempfile::TempDir;
+use walkdir::WalkDir;
+
+const GENERATIONS: &str = "generations";
+const PREVIOUS: &str = "previous";
+const LEASE: &str = "lease";
+
+fn generations(root: &Path) -> PathBuf {
+    root.join(".next-rust").join(GENERATIONS)
+}
+
+pub(super) fn render_spool(cache: &Path) -> Result<TempDir> {
+    // The caller holds the site build lock. A prior interrupted evaluation
+    // cannot own one of these workspaces anymore.
+    for item in fs::read_dir(cache)? {
+        let item = item?;
+        if item.file_type()?.is_dir()
+            && item.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix("render-").is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+            })
+        {
+            fs::remove_dir_all(item.path())?;
+        }
+    }
+    Ok(tempfile::Builder::new()
+        .prefix("render-")
+        .tempdir_in(cache)?)
+}
+
+pub(super) fn generation_name(name: &str) -> bool {
+    name.strip_prefix("gen-").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// Resolve only framework-owned dist links. Arbitrary output symlinks remain
+/// invalid, including links into a generation through a symlinked parent.
+pub(crate) fn resolve_output(output: &Path) -> Result<PathBuf> {
+    let metadata = match fs::symlink_metadata(output) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(output.to_owned()),
+        Err(e) => return Err(e.into()),
+    };
+    if !metadata.file_type().is_symlink() {
+        ensure!(
+            metadata.is_dir(),
+            "not an output directory: {}",
+            output.display()
+        );
+        return Ok(output.to_owned());
+    }
+    let root = output.parent().context("output has no site root")?;
+    let target = fs::read_link(output)?;
+    let mut components = target.components();
+    ensure!(
+        output.file_name().is_some_and(|name| name == "dist")
+            && components.next() == Some(Component::Normal(".next-rust".as_ref()))
+            && components.next() == Some(Component::Normal(GENERATIONS.as_ref())),
+        "unrecognized output symlink: {}",
+        output.display()
+    );
+    let Some(Component::Normal(name)) = components.next() else {
+        anyhow::bail!("invalid publication generation");
+    };
+    ensure!(
+        name.to_str().is_some_and(generation_name)
+            && components.next() == Some(Component::Normal("dist".as_ref()))
+            && components.next().is_none(),
+        "invalid publication generation"
+    );
+    ensure_directory(&root.join(".next-rust"), false)?;
+    ensure_directory(&generations(root), false)?;
+    ensure_directory(&generations(root).join(name), false)?;
+    let resolved = root.join(target);
+    ensure_directory(&resolved, false)?;
+    Ok(resolved)
+}
+
+fn generation_dir(output: &Path) -> Option<&Path> {
+    let parent = output.parent()?;
+    (output.file_name()? == "dist"
+        && parent.file_name()?.to_str().is_some_and(generation_name)
+        && parent.parent()?.file_name()? == GENERATIONS
+        && parent.parent()?.parent()?.file_name()? == ".next-rust")
+        .then_some(parent)
+}
+
+// Protected artifacts are siblings of public dist, never children of it.
+pub(super) fn private_output(output: &Path) -> Option<PathBuf> {
+    generation_dir(output).map(|generation| generation.join("private"))
+}
+
+pub(super) fn manifest_path(root: &Path, output: &Path) -> Result<Option<PathBuf>> {
+    let path = if let Some(generation) = generation_dir(output) {
+        let path = generation.join(MANIFEST_NAME);
+        ensure!(
+            path.is_file(),
+            "active publication has no manifest; restore the previous complete generation"
+        );
+        path
+    } else {
+        let legacy = root.join(".next-rust").join(MANIFEST_NAME);
+        if fs::symlink_metadata(&legacy).is_ok_and(|m| m.file_type().is_symlink()) {
+            ensure!(
+                fs::read_link(&legacy)? == Path::new("../dist/../manifest.json"),
+                "unrecognized manifest symlink"
+            );
+            return Ok(None);
+        }
+        legacy
+    };
+    reject_symlink(&path)?;
+    Ok(path.is_file().then_some(path))
+}
+
+pub(super) fn load_manifest(root: &Path, output: &Path) -> Result<Manifest> {
+    match manifest_path(root, output)? {
+        Some(path) => Manifest::load(&path),
+        None => Ok(Manifest::empty()),
+    }
+}
+
+/// Pin a generation while a native HTTP request is using its files.
+pub(crate) fn lease(output: &Path) -> Result<Option<File>> {
+    let Some(directory) = generation_dir(output) else {
+        return Ok(None);
+    };
+    let path = directory.join(LEASE);
+    reject_symlink(&path)?;
+    let file = File::open(path)?;
+    file.lock_shared()?;
+    ensure!(output.is_dir(), "publication was retired");
+    Ok(Some(file))
+}
+
+/// A concurrent build may retire a generation after reading dist's link but
+/// before opening its lease. Resolve the current publication again on failure.
+pub(crate) fn pin_output(public: &Path) -> Result<(PathBuf, Option<File>)> {
+    let acquire = || {
+        let output = resolve_output(public)?;
+        let lease = lease(&output)?;
+        Ok((output, lease))
+    };
+    acquire().or_else(|_| acquire()).or_else(|_| acquire())
+}
+
+fn new_generation(root: &Path) -> Result<TempDir> {
+    let base = generations(root);
+    ensure_directory(&base, true)?;
+    let generation = tempfile::Builder::new().prefix("gen-").tempdir_in(base)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(generation.path(), fs::Permissions::from_mode(0o755))?;
+    }
+    File::create(generation.path().join(LEASE))?;
+    Ok(generation)
+}
+
+pub(super) struct Stage {
+    directory: TempDir,
+    output: PathBuf,
+    verified_copies: BTreeMap<String, Stamp>,
+}
+
+impl Stage {
+    pub(super) fn new(
+        root: &Path,
+        previous: &Path,
+        replaced: &BTreeSet<&str>,
+        verified: Option<&BTreeMap<String, Entry>>,
+    ) -> Result<Self> {
+        let directory = new_generation(root)?;
+        let output = directory.path().join("dist");
+        fs::create_dir(&output)?;
+        let mut verified_copies = BTreeMap::new();
+        // Independent files preserve the previous generation even if someone
+        // edits an exported file in place. Copy one file at a time.
+        for item in WalkDir::new(previous).min_depth(1) {
+            let item = item?;
+            let name = relative_name(previous, item.path())?;
+            let target = output.join(&name);
+            if item.file_type().is_dir() {
+                fs::create_dir(&target)?;
+            } else {
+                ensure!(item.file_type().is_file(), "invalid output file type");
+                if !replaced.contains(name.as_str()) {
+                    let expected = verified
+                        .and_then(|entries| entries.get(&name))
+                        .and_then(|entry| entry.output_stamp);
+                    let before = expected.filter(|stamp| Stamp::read(item.path()) == Some(*stamp));
+                    let copied = copy_file(item.path(), &target)?;
+                    if let Some(stamp) = before
+                        && copied == stamp.size
+                        && Stamp::read(item.path()) == Some(stamp)
+                        && let Some(target_stamp) =
+                            Stamp::read(&target).filter(|s| s.size == copied)
+                    {
+                        verified_copies.insert(name, target_stamp);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            directory,
+            output,
+            verified_copies,
+        })
+    }
+
+    pub(super) fn output(&self) -> &Path {
+        &self.output
+    }
+
+    pub(super) fn create_private_output(&self) -> Result<PathBuf> {
+        let path = self.directory.path().join("private");
+        fs::create_dir(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(path)
+    }
+
+    pub(super) fn verified_copy(&self, path: &str) -> bool {
+        self.verified_copies
+            .get(path)
+            .is_some_and(|stamp| Stamp::read(&self.output.join(path)) == Some(*stamp))
+    }
+
+    /// Serialize all private build state before the single public switch.
+    pub(super) fn commit(
+        self,
+        root: &Path,
+        old_output: &Path,
+        old: &Manifest,
+        next: &Manifest,
+    ) -> Result<PathBuf> {
+        write_atomic(
+            &self.directory.path().join(MANIFEST_NAME),
+            &serde_json::to_vec(next)?,
+            false,
+        )?;
+        let public = root.join("dist");
+        let target = self.output.strip_prefix(root)?;
+        let legacy = if generation_dir(old_output).is_none() {
+            // Migrate an ordinary dist directory by atomically exchanging it
+            // with the new link, preserving the original as the previous generation.
+            let previous = new_generation(root)?;
+            write_atomic(
+                &previous.path().join(MANIFEST_NAME),
+                &serde_json::to_vec(old)?,
+                false,
+            )?;
+            Some(previous)
+        } else {
+            None
+        };
+        let previous = legacy
+            .as_ref()
+            .map(TempDir::path)
+            .or_else(|| generation_dir(old_output))
+            .context("previous generation")?;
+        write_atomic(
+            &self.directory.path().join(PREVIOUS),
+            previous
+                .file_name()
+                .context("generation name")?
+                .as_encoded_bytes(),
+            false,
+        )?;
+        sync_generation(self.directory.path())?;
+        if let Some(previous) = &legacy {
+            sync_generation(previous.path())?;
+        }
+        sync_directory(&generations(root))?;
+        if let Some(previous) = &legacy {
+            let link = previous.path().join("dist");
+            if old.entries.is_empty() && fs::read_dir(&public)?.next().is_none() {
+                // An empty first-build directory has no published site to
+                // exchange. This path also permits fresh builds on filesystems
+                // that support link replacement but not directory exchange.
+                fs::create_dir(&link)?;
+                let publish_link = self.directory.path().join("publish-link");
+                directory_link(target, &publish_link)?;
+                fs::remove_dir(&public)?;
+                if let Err(error) = fs::rename(&publish_link, &public) {
+                    fs::create_dir(&public)?;
+                    return Err(error).context("publish first generation");
+                }
+            } else {
+                directory_link(target, &link)?;
+                exchange(&link, &public)?;
+            }
+        } else {
+            let link = self.directory.path().join("publish-link");
+            directory_link(target, &link)?;
+            fs::rename(&link, &public).context("atomically publish dist")?;
+        }
+        // No fallible operation between switching the public link and keeping
+        // the directories it references.
+        let _ = self.directory.keep();
+        if let Some(previous) = legacy {
+            let _ = previous.keep();
+        }
+        Ok(self.output)
+    }
+}
+
+/// Flush the complete generation before making it reachable through dist.
+fn sync_generation(directory: &Path) -> Result<()> {
+    for item in WalkDir::new(directory).contents_first(true) {
+        let item = item?;
+        if item.file_type().is_file() {
+            File::open(item.path())?.sync_all()?;
+        } else if item.file_type().is_dir() {
+            sync_directory(item.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn sync_directory(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn copy_file(source: &Path, target: &Path) -> Result<u64> {
+    let metadata = fs::symlink_metadata(source)?;
+    ensure!(
+        metadata.is_file(),
+        "not an ordinary output: {}",
+        source.display()
+    );
+    let copied = fs::copy(source, target)?;
+    File::open(target)?.set_times(FileTimes::new().set_modified(metadata.modified()?))?;
+    Ok(copied)
+}
+
+#[cfg(unix)]
+fn directory_link(target: &Path, link: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(target, link)?;
+    Ok(())
+}
+#[cfg(windows)]
+fn directory_link(target: &Path, link: &Path) -> Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn exchange(left: &Path, right: &Path) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, left, CWD, right, RenameFlags::EXCHANGE)
+        .context("filesystem does not support atomic dist directory exchange")
+}
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn exchange(_left: &Path, _right: &Path) -> Result<()> {
+    anyhow::bail!("atomic migration of an existing dist directory is unsupported on this platform")
+}
+
+/// Keep the old public manifest location for existing tooling. The generation
+/// manifest is authoritative even if the process stopped before creating this link.
+pub(super) fn maintain(root: &Path, active: &Path) -> Result<()> {
+    let Some(directory) = generation_dir(active) else {
+        return Ok(());
+    };
+    let alias = root.join(".next-rust").join(MANIFEST_NAME);
+    let target = Path::new("../dist/../manifest.json");
+    if fs::read_link(&alias).ok().as_deref() != Some(target) {
+        reject_symlink(&alias)?;
+        let temporary = tempfile::tempdir_in(root.join(".next-rust"))?;
+        let link = temporary.path().join(MANIFEST_NAME);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, &link)?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(target, &link)?;
+        fs::rename(link, alias)?;
+    }
+    let previous = fs::read_to_string(directory.join(PREVIOUS))?;
+    ensure!(generation_name(&previous), "invalid previous generation");
+    // Persist the rename before reclaiming anything from older publications.
+    sync_directory(directory)?;
+    sync_directory(&generations(root).join(&previous))?;
+    sync_directory(root)?;
+    sync_directory(&root.join(".next-rust"))?;
+    for item in fs::read_dir(generations(root))? {
+        let item = item?;
+        let path = item.path();
+        let name = item.file_name();
+        if path == directory
+            || name == previous.as_str()
+            || !item.file_type()?.is_dir()
+            || !name.to_str().is_some_and(generation_name)
+        {
+            continue;
+        }
+        let lock = path.join(LEASE);
+        reject_symlink(&lock)?;
+        // A crashed stage has no readers. A serving generation remains
+        // available until every request has released its shared lease.
+        if let Ok(file) = File::open(lock)
+            && file.try_lock().is_ok()
+        {
+            fs::remove_dir_all(path)?;
+        } else if fs::read_dir(&path)?.next().is_none() {
+            fs::remove_dir(path)?;
+        }
+    }
+    Ok(())
+}

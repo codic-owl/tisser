@@ -1,0 +1,15 @@
+/target/
+/dist
+/.next-rust/
+/node_modules/
+/frontend/node_modules/
+/public/assets/react-counter.js
+/.playwright-mcp/
+/.agents/
+/.codex/
+/.aws/
+
+.env
+.env.*
+!.env.example
+!.env.public.example

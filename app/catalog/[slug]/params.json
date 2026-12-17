@@ -1,0 +1,4 @@
+[
+  {"slug":"cedar", "title":"Cedar", "description":"A statically generated page built from one data record."},
+  {"slug":"fern", "title":"Fern", "description":"An independent page with the same shared Rust renderer."}
+]

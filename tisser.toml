@@ -1,0 +1,137 @@
+# Every section and key is optional. Removing this file is equivalent to defaults.
+# Enable only the features your application needs. Changes are picked up by `dev`.
+
+[site]
+base_url = "http://localhost:3000" # local development origin
+
+[routing]
+trailing_slash = true        # false: preserve slashless canonical URLs
+runtime = false              # unenumerated [param]/[...path] request-time pages
+max_concurrent = 8            # bound concurrent request-time renders
+
+[images]
+mode = "hybrid"                # hybrid (default), build-time (pure static), on-demand
+# prebuild_widths = [640]      # omit: closest configured width to 640
+cache_max_bytes = 268435456    # 256 MiB persistent runtime image cache, 0 disables
+cache_max_entries = 1024
+runtime_max_entry_bytes = 33554432
+runtime_max_concurrent = 1
+enabled = false               # optimize local public/ PNG, JPEG and WebP images
+auto = false                  # opt in to optimizing ordinary rendered img tags
+runtime = false               # legacy exact-width lookup API for build-time mode
+widths = [320, 640, 1280]
+convert = true               # false: optimize in the original format
+formats = ["webp"]           # webp, avif, jpeg, png (when convert=true)
+quality = 80                  # JPEG/AVIF quality (WebP lossless)
+png_compression = "default"    # fast, default, best
+avif_speed = 6
+# sources = ["images/banner.png"] # empty/omitted: all supported public/ images
+max_pixels = 40000000
+max_source_bytes = 52428800
+
+# Exact paths relative to public/; override any image setting.
+# [images.overrides."demo/banner.png"]
+# enabled = true
+# convert = false
+# widths = [320, 640]
+# png_compression = "best"
+
+[cache]
+enabled = true
+incremental_index = true       # strong file identity fast path; false = strict hashing
+fingerprint_assets = true
+immutable_max_age = 31536000
+html_max_age = 0
+unversioned_max_age = 0
+retain_immutable_seconds = 604800
+
+[sitemap]
+enabled = true
+lastmod = "auto"              # auto, explicit, or off
+images = true                  # discover original primary-content image URLs
+hreflang = true                # emit only explicitly declared language alternatives
+max_urls = 50000               # split larger sitemaps and generate an index
+robots = true                 # also generate robots.txt with sitemap location
+
+[prefetch]
+enabled = false               # optional feature, no changes to ordinary links needed
+mode = "opt-out"              # links: opt-out (default) or opt-in via data-prefetch
+route_mode = "opt-out"        # static targets: opt-out or opt-in via include/metadata
+include = []                  # exact route paths for target opt-in
+exclude = []                  # exact route paths to never prefetch
+exclude_noindex = true        # developer can set false; unrelated to sitemap exclusion
+hover = true
+focus = true
+viewport = false
+hover_delay_ms = 80
+respect_save_data = true
+skip_slow_connections = true
+max_entries = 8
+max_concurrent = 2
+ttl_seconds = 30
+max_document_bytes = 524288   # per-document estimated HTML bytes, 0 = unlimited
+max_total_bytes = 2097152     # estimated HTML bytes per current document, 0 = unlimited
+
+[metadata]
+enabled = false
+auto_canonical = true         # requires site.base_url to auto-generate URLs
+data_title = true             # use page data.title if present
+
+# [metadata.defaults]
+# title = "Home"
+# title_template = "%s · Tisser"
+# description = "An HTML-first Rust web framework"
+
+# [env]
+# public = ["PUBLIC_SITE_NAME"]
+
+# [htmx]
+# mode = "auto"                 # manual (default), auto, always, off
+
+# [javascript]                  # requires optional Cargo feature javascript
+# enabled = true
+# source_dir = "frontend"
+# minify = true
+# sourcemaps = false
+# target = "es2022"
+# [javascript.entries]
+# "scripts/site.js" = "site.ts"
+
+# [css]                         # requires optional Cargo feature css
+# enabled = true
+# source_dir = "styles"         # or public for same-name existing stylesheets
+# minify = true
+# [css.targets]
+# safari = "13.1"
+# chrome = "90"
+# [css.entries]
+# "assets/site.css" = "site.css"
+
+# [compression]
+# enabled = true
+# gzip = true
+# brotli = true
+# min_bytes = 512
+# gzip_level = 6
+# brotli_quality = 4
+
+# [isr]                         # also set routing.runtime = true
+# enabled = true
+# max_entries = 256
+# max_bytes = 67108864
+# max_entry_bytes = 2097152
+# [isr.routes."posts/[slug]"]
+# ttl_seconds = 60
+# stale_seconds = 60
+# tags = ["posts"]
+# cache_noindex = false
+
+# [navigation]                 # optional persistent-shell page navigation
+# enabled = true
+# mode = "opt-out"
+# max_document_bytes = 8388608
+# timeout_ms = 10000
+# view_transitions = false
+# respect_reduced_motion = false  # opt in to honoring the preference for View Transitions
+# exclude = ["/api/*", "/admin/*", "/admin"]
+# allow_no_store = false

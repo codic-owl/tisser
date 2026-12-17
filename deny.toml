@@ -1,0 +1,43 @@
+# Check the complete locked dependency graph, including the optional compilers.
+# Do not scope the check to the host platform.
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# Reviewed, expiring exceptions limited to the existing direct dependents.
+# Recheck upstream releases before extending either exception.
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "Unmaintained compile-time macro; rav1e 0.8.1 is the latest release and has no replacement yet.", allow = ["rav1e@0.8.1"], expiry = "2027-02-08" },
+    { id = "RUSTSEC-2026-0235", reason = "Required by the Lightning CSS bundler through parcel_sourcemap; Tisser uses text CSS only, supplies no source map and never reads serialized source-map archives. No compatible upstream update exists.", allow = ["parcel_sourcemap@2.1.2"], expiry = "2027-02-08" },
+]
+
+# Dependency license policy, separate from the framework's eventual license.
+# MPL-2.0 covers the CSS tooling; its file-level obligations must be honored
+# when distributing a binary. Unknown license terms require explicit review.
+[licenses]
+include-dev = true
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "NCSA",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+# Registry-disabled workspace crates are excluded from this dependency check.
+# Their dependencies remain in the graph and are all checked.
+[licenses.private]
+ignore = true

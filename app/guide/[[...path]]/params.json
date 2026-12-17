@@ -1,0 +1,5 @@
+[
+  {"title":"Guide"},
+  {"path":["routing"],"title":"Routing"},
+  {"path":["routing","parameters"],"title":"Path parameters"}
+]

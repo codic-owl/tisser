@@ -1,0 +1,21 @@
+<section class="hero compact">
+  <p class="eyebrow">How it works</p>
+  <h1>Folders are routes.</h1>
+  <p class="lede">Pages are HTML templates inside <code>app/</code>. Ancestor layouts compose them into complete documents, and fragments are served by themselves.</p>
+  <pre><code>app/
+  layout.html
+  page.html
+  about/
+    page.html
+  catalog/
+    layout.html
+    page.html
+    [slug]/
+      page.html
+      params.json
+  fragments/
+    welcome/
+      fragment.html</code></pre>
+  <p>Each output records exactly the data row and templates it used. Add a page or a catalog entry, then run the same build command to generate only the missing output.</p>
+  <a class="button" href="/">← Back home</a>
+</section>
