@@ -1,0 +1,33 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Rust tests (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      CARGO_TERM_COLOR: always
+      RAYON_NUM_THREADS: "2"
+    steps:
+      - name: Check out Tisser
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Use the repository's Rust toolchain
+        run: rustc --version --verbose
+      - name: Test all Cargo features
+        run: cargo test --locked --workspace --all-targets --all-features --jobs 2 -- --test-threads=2
