@@ -78,6 +78,7 @@ max_entries=${delayed ? 3 : 1}
 max_concurrent=1
 ttl_seconds=${delayed ? 2 : 30}
 manifest_refresh_seconds=${delayed ? 60 : 1}
+revalidate_on_click=true
 [security]
 enabled=${!shell}
 [htmx]

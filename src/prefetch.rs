@@ -83,7 +83,7 @@ pub(crate) fn generate(
     let settings = serde_json::json!({
         "trailing_slash":trailing_slash,"mode":config.mode,"viewport":config.viewport,"hover":config.hover,"focus":config.focus,"hover_delay_ms":config.hover_delay_ms,
         "respect_save_data":config.respect_save_data,"skip_slow_connections":config.skip_slow_connections,
-        "max_entries":config.max_entries,"max_concurrent":config.max_concurrent,"ttl_seconds":config.ttl_seconds,"max_total_bytes":config.max_total_bytes,"manifest_refresh_seconds":config.manifest_refresh_seconds,
+        "max_entries":config.max_entries,"max_concurrent":config.max_concurrent,"ttl_seconds":config.ttl_seconds,"max_total_bytes":config.max_total_bytes,"manifest_refresh_seconds":config.manifest_refresh_seconds,"revalidate_on_click":config.revalidate_on_click,
     });
     let mut document = settings.clone();
     document["routes"] = serde_json::to_value(sizes.keys().collect::<Vec<_>>())?;

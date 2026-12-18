@@ -614,6 +614,69 @@ pub(crate) fn placeholder_styles(catalog: &ImageCatalog) -> BTreeMap<String, Vec
     }).collect()
 }
 
+/// A body stylesheet can suspend rendering midway through an article. Keep
+/// generated placeholder CSS in the document head, deduplicated and scoped
+/// to its content-addressed image class. Fragments retain the local links.
+pub(crate) fn hoist_placeholder_styles(html: String) -> Result<String> {
+    if !html.contains("data-tisser-image-placeholder") {
+        return Ok(html);
+    }
+    let mut has_head = false;
+    let mut styles = std::collections::BTreeSet::new();
+    let stripped = lol_html::rewrite_str(
+        &html,
+        lol_html::RewriteStrSettings::new()
+            .append_element_content_handler(lol_html::element!("head", |_| {
+                has_head = true;
+                Ok(())
+            }))
+            .append_element_content_handler(lol_html::element!(
+                "link[data-tisser-image-placeholder]",
+                |el| {
+                    let Some(href) = el.get_attribute("href") else {
+                        return Ok(());
+                    };
+                    let valid = href
+                        .strip_prefix("/_next-rust/images/")
+                        .and_then(|name| name.strip_suffix(".css"))
+                        .is_some_and(|hash| {
+                            hash.len() == 64
+                                && hash
+                                    .bytes()
+                                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                        });
+                    if valid
+                        && el.get_attribute("rel").as_deref() == Some("stylesheet")
+                        && el.attributes().len() == 3
+                    {
+                        styles.insert(href);
+                        el.remove();
+                    }
+                    Ok(())
+                }
+            )),
+    )?;
+    if !has_head || styles.is_empty() {
+        return Ok(html);
+    }
+    let links = styles
+        .into_iter()
+        .map(|href| {
+            format!("<link rel=\"stylesheet\" href=\"{href}\" data-tisser-image-placeholder>")
+        })
+        .collect::<String>();
+    Ok(lol_html::rewrite_str(
+        &stripped,
+        lol_html::RewriteStrSettings::new().append_element_content_handler(lol_html::element!(
+            "head",
+            |el| {
+                el.append(&links, lol_html::html_content::ContentType::Html);
+                Ok(())
+            }
+        )),
+    )?)
+}
+
 fn responsive_sources(info: &ImageInfo, sizes: &str) -> String {
     let mut html = String::new();
     for format in [
@@ -760,7 +823,7 @@ pub(crate) fn decorate_html(
                     if !previous.split_ascii_whitespace().any(|name| name == class) {
                         el.set_attribute("class", format!("{previous} {class}").trim())?;
                         el.before(
-                            &format!("<link rel=\"stylesheet\" href=\"/{css}\">"),
+                            &format!("<link rel=\"stylesheet\" href=\"/{css}\" data-tisser-image-placeholder>"),
                             ContentType::Html,
                         );
                     }
@@ -811,7 +874,9 @@ pub(crate) fn render_image(
     let sizes = sizes.as_deref().unwrap_or("100vw");
     let mut html = String::new();
     if let Some((placeholder, css)) = info.and_then(placeholder_style) {
-        html.push_str(&format!("<link rel=\"stylesheet\" href=\"/{css}\">"));
+        html.push_str(&format!(
+            "<link rel=\"stylesheet\" href=\"/{css}\" data-tisser-image-placeholder>"
+        ));
         class = Some(match class {
             Some(class) => format!("{class} {placeholder}"),
             None => placeholder,

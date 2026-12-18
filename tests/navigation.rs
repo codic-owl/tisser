@@ -159,3 +159,35 @@ fn developer_controls_reduced_motion_policy_for_view_transitions() {
     assert_eq!(b.build(BuildMode::Incremental).unwrap().pages.built, 1);
     assert_eq!(script(&output(p, "index.html")), default_script);
 }
+
+#[test]
+fn generated_blur_styles_live_in_head_without_changing_the_shell() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path();
+    write(
+        p,
+        "tisser.toml",
+        "[navigation]\nenabled=true\n[images]\nenabled=true\nauto=true\nmode='build-time'\nwidths=[40]\nplaceholder=true\n",
+    );
+    write(
+        p,
+        "app/layout.html",
+        r#"<!doctype html><html data-next-rust-shell="site"><head><title>Test</title></head><body><main data-next-rust-outlet="body">{{ content }}</main></body></html>"#,
+    );
+    write(p, "app/page.html", "<h1>Home</h1>");
+    write(
+        p,
+        "app/next/page.html",
+        r#"<h1>Article</h1><img src="/sample.png" alt="Image">{{ image("/sample.png", "Repeated") }}"#,
+    );
+    fs::create_dir_all(p.join("public")).unwrap();
+    fs::copy("public/demo/banner.png", p.join("public/sample.png")).unwrap();
+    Builder::new(p).build(BuildMode::Full).unwrap();
+    let home = output(p, "index.html");
+    let article = output(p, "next/index.html");
+    let (head, body) = article.split_once("</head>").unwrap();
+    assert_eq!(head.matches("data-tisser-image-placeholder").count(), 1);
+    assert!(!body.contains("data-tisser-image-placeholder"));
+    assert_eq!(shell_hash(&home), shell_hash(&article));
+    assert!(body.contains("tiss-blur-"));
+}

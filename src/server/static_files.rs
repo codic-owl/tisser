@@ -260,7 +260,9 @@ pub(super) async fn serve_site_file(
             && let Some(entry) = representations.selected(encoding_suffix(selected.headers()))
             && let Some(status) = entry.precondition(headers)
         {
-            return Ok::<_, Infallible>(encoded_precondition(status, entry, selected.headers()));
+            let mut response = encoded_precondition(status, entry, selected.headers());
+            tag_static_prefetch(snapshot, &representations, &mut response);
+            return Ok::<_, Infallible>(response);
         }
     }
     let entry = if snapshot.enabled && cacheable_method && !varies {
@@ -280,6 +282,7 @@ pub(super) async fn serve_site_file(
                 header::HeaderValue::from_static("no-store"),
             );
         }
+        tag_static_prefetch(snapshot, &representations, &mut response);
         return Ok::<_, Infallible>(response);
     }
     if cacheable_method {
@@ -381,7 +384,33 @@ pub(super) async fn serve_site_file(
             );
         }
     }
+    if !from_fallback && cacheable_method {
+        tag_static_prefetch(snapshot, &representations, &mut response);
+    }
     Ok(response)
+}
+
+// Only verified static HTML from the pinned publication can receive this
+// token. A 304 also carries the current token so the browser can update its
+// cached response when another page changed but this page's ETag did not.
+fn tag_static_prefetch(
+    snapshot: &crate::http_cache::Snapshot,
+    representations: &crate::http_cache::Representations<'_>,
+    response: &mut Response,
+) {
+    if matches!(response.status(), StatusCode::OK | StatusCode::NOT_MODIFIED)
+        && representations
+            .raw
+            .is_some_and(|entry| entry.html && entry.current())
+        && representations
+            .selected(encoding_suffix(response.headers()))
+            .is_some()
+        && let Some(version) = snapshot.prefetch_version()
+    {
+        response
+            .headers_mut()
+            .insert("x-tisser-prefetch-version", version.clone());
+    }
 }
 
 // Build output directories are owned by the trusted application, never by

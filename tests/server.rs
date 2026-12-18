@@ -180,6 +180,26 @@ async fn slashless_canonical_pages_keep_static_outputs_and_cache_validators() {
     };
     let response = get("/about?x=1").await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let revision =
+        fs::read_to_string(dir.path().join("dist/_next-rust/prefetch-version.txt")).unwrap();
+    assert_eq!(
+        response.headers()["x-tisser-prefetch-version"],
+        revision.as_str()
+    );
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "public, max-age=0, must-revalidate"
+    );
+    let version_response = get("/_next-rust/prefetch-version.txt").await.unwrap();
+    assert_eq!(
+        version_response.headers()[header::CACHE_CONTROL],
+        "no-store"
+    );
+    assert!(
+        !version_response
+            .headers()
+            .contains_key("x-tisser-prefetch-version")
+    );
     let etag = response.headers()[header::ETAG].clone();
     assert_eq!(
         to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
@@ -193,6 +213,38 @@ async fn slashless_canonical_pages_keep_static_outputs_and_cache_validators() {
         .oneshot(
             Request::builder()
                 .uri("/about")
+                .header(header::IF_NONE_MATCH, etag.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        conditional.headers()["x-tisser-prefetch-version"],
+        revision.as_str()
+    );
+    assert_eq!(
+        get("/missing").await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let runtime = get("/blog/hello").await.unwrap();
+    assert_eq!(runtime.status(), StatusCode::OK);
+    assert_eq!(runtime.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(!runtime.headers().contains_key("x-tisser-prefetch-version"));
+    // A different public page changes the publication token without changing
+    // the ETag of /about. Conditional HTML responses refresh that token.
+    fs::create_dir_all(dir.path().join("app/another")).unwrap();
+    fs::write(dir.path().join("app/another/page.html"), "<h1>Another</h1>").unwrap();
+    builder.build(BuildMode::Incremental).unwrap();
+    let new_revision =
+        fs::read_to_string(dir.path().join("dist/_next-rust/prefetch-version.txt")).unwrap();
+    assert_ne!(new_revision, revision);
+    let conditional = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/about")
                 .header(header::IF_NONE_MATCH, etag)
                 .body(Body::empty())
                 .unwrap(),
@@ -201,12 +253,9 @@ async fn slashless_canonical_pages_keep_static_outputs_and_cache_validators() {
         .unwrap();
     assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(
-        get("/missing").await.unwrap().status(),
-        StatusCode::NOT_FOUND
+        conditional.headers()["x-tisser-prefetch-version"],
+        new_revision.as_str()
     );
-    let runtime = get("/blog/hello").await.unwrap();
-    assert_eq!(runtime.status(), StatusCode::OK);
-    assert_eq!(runtime.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         get("/blog/hello/").await.unwrap().headers()[header::LOCATION],
         "/blog/hello"

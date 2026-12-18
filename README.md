@@ -883,8 +883,9 @@ respect_save_data = true
 skip_slow_connections = true
 max_entries = 8
 max_concurrent = 2
-ttl_seconds = 30
+ttl_seconds = 300
 manifest_refresh_seconds = 5
+revalidate_on_click = false # opt in to a server round trip before reuse
 max_document_bytes = 524288
 max_total_bytes = 2097152
 ```
@@ -898,17 +899,22 @@ max_total_bytes = 2097152
 `mode="opt-in"` requires the attribute; `mode="opt-out"` needs no changes to ordinary anchors. Only pages with links eligible under the selected link mode load the client script. `route_mode="opt-in"` selects concrete targets via `include` or page `metadata.prefetch:true`; `route_mode="opt-out"` allows all eligible static targets. An exact path in `exclude` or `metadata.prefetch:false` explicitly denies the target. `exclude_noindex` controls whether declared/rendered robots noindex excludes a target, independently of sitemap policy. Developers decide which pages are private by explicit exclusion; the framework doesn't infer privacy from URL names or equate sitemap exclusion with privacy. Runtime-only routes, other origins, query/fragment links, downloads, and HTMX action requests are not automatically prefetched; do not overlap static allowlisted URLs with private/mutating custom handlers.
 
 Hover intent includes a configurable delay and cancellation when the pointer leaves before scheduling; focus and viewport triggers are switchable. Configurable connection checks respect save-data and slow connections by default. Per-document and total byte limits estimate the size of uncompressed generated HTML (0 disables that limit); entry/concurrency/lifetime limits bound speculative candidates. The lightweight generated script embeds trigger policy. It reads a small
-deployment revision on intent and periodically while visible speculative
-entries remain, and fetches the route manifest only when its revision changes.
-The revision covers the exact eligible HTML content hashes (including
-same-size edits), allowlist and policy. A changed or inaccessible revision
-retires previous speculative entries and invalidates persistent-shell
-prefetches; a policy mismatch requires an updated document. Native serving
-returns the revision and manifest with `Cache-Control: no-store`; configure
-equivalent rules for `/_next-rust/prefetch-version.txt` and
-`/_next-rust/prefetch.json` on external hosts. This minimizes stale allowlists,
-but browser-managed native prefetch caches still follow HTTP freshness and
-cannot be forcibly erased; use revalidation-friendly HTML cache policies. In Chromium-compatible browsers, native document [Speculation Rules](https://developer.mozilla.org/en-US/docs/Web/API/Speculation_Rules_API) allow genuine prefetch reuse; other browsers use `<link rel="prefetch">`. Browser cache policy and timing can still cause a normal request/revalidation. No custom SPA navigation or service worker; links work with JavaScript off. Trigger, connection, target or budget updates rebuild only generated prefetch assets; a link-mode change rerenders only pages whose script-inclusion decision changes. Disabling prefetch removes its generated files.
+deployment revision on demand and periodically while visible speculative
+entries remain. It retains the allowlist across compatible shell navigation
+and fetches it again only when the revision changes. The revision covers the
+eligible HTML content hashes (including same-size edits), allowlist and policy.
+A changed or inaccessible revision invalidates speculative entries.
+Tisser's native server attaches a verified publication token to static HTML.
+Compatible shell navigation may retain these public documents for
+`ttl_seconds` (five minutes by default), with bounded least-recently-used
+eviction and background invalidation. A click can reuse its entry locally
+while the publication token remains known. Set `revalidate_on_click=true`
+when every prefetched click must check the server first. Private, no-store and
+explicit no-cache responses cannot use this version-bound cache.
+Native serving returns the revision and manifest with `Cache-Control: no-store`;
+configure equivalent rules on external hosts for `/_next-rust/prefetch-version.txt`
+and `/_next-rust/prefetch.json`. Browser-managed native prefetch caches and
+responses without the verified publication token follow HTTP freshness. In Chromium-compatible browsers, native document [Speculation Rules](https://developer.mozilla.org/en-US/docs/Web/API/Speculation_Rules_API) allow genuine prefetch reuse; other browsers use `<link rel="prefetch">`. Browser cache policy and timing can still cause a normal request/revalidation. No custom SPA navigation or service worker; links work with JavaScript off. Trigger, connection, target or budget updates rebuild only generated prefetch assets; a link-mode change rerenders only pages whose script-inclusion decision changes. Disabling prefetch removes its generated files.
 
 ## Incremental caching
 

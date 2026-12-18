@@ -386,6 +386,8 @@ pub struct PrefetchConfig {
     pub ttl_seconds: u64,
     /// Revalidate the deployment revision while speculative entries exist.
     pub manifest_refresh_seconds: u64,
+    /// Require an additional manifest revision request before each prefetched click.
+    pub revalidate_on_click: bool,
     /// Estimated uncompressed document bytes; zero disables the corresponding budget.
     pub max_document_bytes: usize,
     pub max_total_bytes: usize,
@@ -407,8 +409,9 @@ impl Default for PrefetchConfig {
             skip_slow_connections: true,
             max_entries: 8,
             max_concurrent: 2,
-            ttl_seconds: 30,
+            ttl_seconds: 300,
             manifest_refresh_seconds: 5,
+            revalidate_on_click: false,
             max_document_bytes: 512 * 1024,
             max_total_bytes: 2 * 1024 * 1024,
         }

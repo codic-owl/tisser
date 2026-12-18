@@ -41,8 +41,28 @@
     if (node.tagName === 'LINK') return ['canonical','alternate','icon','apple-touch-icon'].includes((node.getAttribute('rel') || '').toLowerCase());
     return node.tagName === 'SCRIPT' && !node.hasAttribute('src') && (node.getAttribute('type') || '').toLowerCase() === 'application/ld+json';
   }
+  function placeholderStyle(node) {
+    return node.tagName==='LINK' && node.hasAttribute('data-tisser-image-placeholder') &&
+      node.getAttribute('rel')==='stylesheet' && node.attributes.length===3 &&
+      /^\/_next-rust\/images\/[a-f0-9]{64}\.css$/.test(node.getAttribute('href')||'');
+  }
+  function syncPlaceholderStyles(doc) {
+    const wanted=new Set([...doc.head.children].filter(placeholderStyle).map(n=>n.getAttribute('href')));
+    for(const node of [...document.head.children].filter(placeholderStyle)){
+      const href=node.getAttribute('href');
+      if(wanted.has(href))wanted.delete(href);
+      else node.remove();
+    }
+    for(const href of wanted){
+      const link=document.createElement('link');
+      link.rel='stylesheet';
+      link.setAttribute('href',href);
+      link.setAttribute('data-tisser-image-placeholder','');
+      document.head.append(link);
+    }
+  }
   function resources(doc,base) {
-    return [...doc.head.children].filter(n => !managed(n) && !n.hasAttribute('data-next-rust-prefetch')).map(n=>{
+    return [...doc.head.children].filter(n => !managed(n) && !placeholderStyle(n) && !n.hasAttribute('data-next-rust-prefetch')).map(n=>{
       const resolved=[];
       for(const name of ['src','href']){
         if(n.hasAttribute(name)){try{resolved.push(new URL(n.getAttribute(name),base).href);}catch{resolved.push(String(base));}}
@@ -143,7 +163,15 @@
     } finally { reader.releaseLock(); }
     const doc = parser.parseFromString(html,'text/html');
     if (!compatible(doc,url)) return null;
-    return {doc,bytes,expires:Date.now()+freshSeconds(response)*1000};
+    const cc=response.headers.get('cache-control')||'';
+    const version=response.headers.get('x-tisser-prefetch-version');
+    // This token is emitted only for verified public static HTML served from
+    // a pinned Tisser publication. Explicit no-cache/private/no-store rules
+    // still require ordinary HTTP behavior.
+    const publication=/(?:^|,)\s*public(?:\s*,|\s*$)/i.test(cc)
+        && !/(?:^|,)\s*no-cache(?:\s*[=,]|\s*$)/i.test(cc)
+        && /^[a-f0-9]{64}$/.test(version||'') ? version : null;
+    return {doc,bytes,expires:Date.now()+freshSeconds(response)*1000,publication};
   }
   function removePrefetch(key) {
     const item=prefetched.get(key);
@@ -158,21 +186,36 @@
     prunePrefetch();
     const key=keyFor(url);
     const prior=prefetched.get(key);
-    if (prior) return {promise:prior.promise,cancel:()=>{}};
+    if (prior) {
+      prefetched.delete(key);prefetched.set(key,prior);
+      return {promise:prior.promise,cancel:()=>{}};
+    }
     const maxEntries=Math.min(64,Math.max(1,budget.maxEntries||8));
     const maxTotal=Math.min(64*1024*1024,budget.maxTotal||8*1024*1024);
     const maxBytes=Math.min(settings.max_document_bytes,budget.bytes||settings.max_document_bytes,maxTotal);
-    if (prefetched.size >= maxEntries || [...prefetched.values()].reduce((sum,i)=>sum+i.reserved,0)+maxBytes > maxTotal) return null;
+    // Retain completed pages across shell navigations, evicting the oldest
+    // reusable entry before requesting another. Do not evict an active fetch.
+    const exceedsBudget=()=>prefetched.size>=maxEntries || [...prefetched.values()].reduce((sum,i)=>sum+i.reserved,0)+maxBytes>maxTotal;
+    while(exceedsBudget()){
+      const oldest=[...prefetched].find(([,entry])=>entry.done);
+      if(!oldest)return null;
+      removePrefetch(oldest[0]);
+    }
     const controller=new AbortController();
-    const entry={controller,reserved:maxBytes,done:false,expires:0};
+    const deadline=Date.now()+budget.ttl*1000;
+    const entry={controller,reserved:maxBytes,done:false,expires:0,version:budget.version};
     const timer=setTimeout(()=>controller.abort(),settings.timeout_ms);
     entry.promise=load(url,controller.signal,maxBytes,true).then(result=>{
       entry.done=true;
-      if (!result) { if(prefetched.get(key)===entry) prefetched.delete(key);return null; }
+      if (!result || (result.publication && budget.version && result.publication!==budget.version)) {
+        if(prefetched.get(key)===entry)prefetched.delete(key);return null;
+      }
       entry.reserved=result.bytes;
-      entry.expires=Math.min(result.expires,Date.now()+budget.ttl*1000);
-      // Completed must-revalidate/no-cache responses are not reused in JS;
-      // their normal HTTP cache entry can still accelerate a conditional fetch.
+      // A matching publication can use the bounded client cache until its
+      // background revision check invalidates it. External responses without
+      // that proof still use ordinary HTTP freshness.
+      entry.expires=result.publication && result.publication===budget.version
+        ? deadline : Math.min(result.expires,deadline);
       if(entry.expires<=Date.now() && prefetched.get(key)===entry)prefetched.delete(key);
       return result;
     }).catch(()=>{if(prefetched.get(key)===entry)prefetched.delete(key);return null;}).finally(()=>clearTimeout(timer));
@@ -251,15 +294,28 @@
     try {
       prunePrefetch();
       const key=keyFor(url);
+      let checkedVersion=null;
       if(prefetched.has(key) && window.__nextRustPrefetch) {
-        await window.__nextRustPrefetch.validate();
+        const api=window.__nextRustPrefetch;
+        // Older stable scripts do not have the new client-cache API.
+        if(api.revalidateOnClick===false && api.currentVersion){
+          checkedVersion=api.currentVersion();
+        }else{
+          checkedVersion=await (api.version ? api.version() : api.validate().then(ok=>ok?'legacy':null));
+        }
         if(id!==serial)return;
         if(controller.signal.aborted){native(url,pop);return;}
+        if(!checkedVersion)removePrefetch(key);
       }
       const item=prefetched.get(key);
       let fetched=item?await item.promise:null;
-      if (item && prefetched.get(key)===item) prefetched.delete(key);
-      if (id!==serial) return;
+      if(fetched && (prefetched.get(key)!==item || item.expires<=Date.now() ||
+          (item.version && item.version!==checkedVersion)))fetched=null;
+      if(item && prefetched.get(key)===item){
+        if(fetched){prefetched.delete(key);prefetched.set(key,item);}
+        else removePrefetch(key);
+      }
+      if(id!==serial)return;
       if (!fetched) fetched=await load(url,controller.signal);
       if (id!==serial) return;
       if (!fetched || controller.signal.aborted) {native(url,pop);return;}
@@ -277,6 +333,9 @@
           cleanRoute(old);
           if(!pop){targetEntry=newEntry();history.pushState({[stateKey]:{id:targetEntry,x:0,y:0}},'',url.href);}
           renderedEntry=targetEntry || renderedEntry;
+          // Only content-addressed generated blur styles can vary between
+          // otherwise compatible documents. Their rules do not affect layout.
+          syncPlaceholderStyles(doc);
           // Relative resource URLs are resolved against the new route.
           for(const [name,el] of old)el.replaceChildren(...[...incoming.get(name).childNodes].map(n=>document.importNode(n,true)));
           updateHead(doc);

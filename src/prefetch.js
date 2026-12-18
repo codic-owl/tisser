@@ -5,7 +5,7 @@
   if ((settings.respect_save_data && connection?.saveData) || (settings.skip_slow_connections && /(^|-)2g$/.test(connection?.effectiveType || ''))) return;
   if (!settings.hover && !settings.focus && !settings.viewport) return;
   let manifestPromise;
-  let epoch=0;
+  let lastVerified=0;
   let allowed;
   let sizes;
   let totalBytes = 0;
@@ -18,13 +18,16 @@
   const selector = settings.mode === 'opt-in' ? 'a[href][data-prefetch]' : 'a[href]';
   const nativeRules = HTMLScriptElement.supports?.('speculationrules');
   let manifest;
-  function clearSpeculation() {
+  function clearIntents() {
     queued.clear();
     // Clear maps before cancelling so completion callbacks cannot drain a stale queue.
     const handles=[...active.values()];
-    active.clear();started.clear();totalBytes=0;liveUntil=0;
+    active.clear();started.clear();totalBytes=0;
     for (const handle of handles) handle.remove();
     document.head.querySelectorAll('[data-next-rust-prefetch]').forEach(node=>node.remove());
+  }
+  function clearSpeculation() {
+    clearIntents();liveUntil=0;lastVerified=0;
     window.__nextRustNavigation?.invalidatePrefetch?.();
   }
   async function request(path, controller) {
@@ -34,35 +37,42 @@
   }
   function getManifest() {
     if(manifestPromise)return manifestPromise;
-    const requestedEpoch=epoch;
     const controller=new AbortController();
     const timeout=setTimeout(()=>controller.abort(),3000);
     const promise=(async()=>{
       try {
-        const version=await (await request('/_next-rust/prefetch-version.txt',controller)).text();
-        if(requestedEpoch!==epoch)return null;
-        if(manifest?.version===version)return manifest;
+        const readVersion=()=>request('/_next-rust/prefetch-version.txt',controller).then(response=>response.text());
+        const readManifest=()=>request('/_next-rust/prefetch.json',controller).then(response=>response.json());
+        // Initial intent has no local manifest: fetch both concurrently and
+        // accept only matching publication versions.
+        const [version,initial]=manifest ? [await readVersion(),null] : await Promise.all([readVersion(),readManifest()]);
+        if(manifest?.version===version){lastVerified=Date.now();return manifest;}
         clearSpeculation();manifest=undefined;allowed=undefined;sizes=undefined;
-        const value=await (await request('/_next-rust/prefetch.json',controller)).json();
-        if(requestedEpoch!==epoch)return null;
+        const value=initial??await readManifest();
         // Reject a publication racing these two requests, or a policy change
         // that requires the next document to load an updated script.
         if(value.version!==version || !Array.isArray(value.routes) ||
           Object.keys(settings).some(key=>value[key]!==settings[key]))return null;
-        manifest=value;allowed=new Set(value.routes);sizes=value.sizes||{};
+        manifest=value;allowed=new Set(value.routes);sizes=value.sizes||{};lastVerified=Date.now();
         return value;
       }catch{
-        if(requestedEpoch===epoch){clearSpeculation();manifest=undefined;allowed=undefined;sizes=undefined;}
+        clearSpeculation();manifest=undefined;allowed=undefined;sizes=undefined;
         return null;
       }finally{
         clearTimeout(timeout);
+        controller.abort();
         if(manifestPromise===promise)manifestPromise=undefined;
       }
     })();
     manifestPromise=promise;
     return promise;
   }
-  window.__nextRustPrefetch={validate:async()=>Boolean(await getManifest())};
+  window.__nextRustPrefetch={
+    validate:async()=>Boolean(await getManifest()),
+    version:async()=>(await getManifest())?.version||null,
+    currentVersion:()=>manifest?.version||null,
+    revalidateOnClick:settings.revalidate_on_click!==false
+  };
   setInterval(()=>{
     if(Date.now()<liveUntil && !document.hidden)getManifest();
   },settings.manifest_refresh_seconds*1000);
@@ -90,7 +100,8 @@
     const prior = pending.get(c.key);
     if (prior && prior.cause !== 'hover') return;
     pending.set(c.key, {token, cause});
-    const current = await getManifest();
+    const current = manifest && Date.now()-lastVerified<settings.manifest_refresh_seconds*1000
+      ? manifest : await getManifest();
     if (pending.get(c.key)?.token !== token) return;
     pending.delete(c.key);
     if (!current || !allowed?.has(c.key) || started.has(c.key) || queued.has(c.key) || !link.isConnected || candidate(link)?.key !== c.key) return;
@@ -117,7 +128,7 @@
       started.add(key);
       liveUntil=Math.max(liveUntil,Date.now()+settings.ttl_seconds*1000);
       const nav = window.__nextRustNavigation?.prefetch(item.link, {
-        bytes, maxEntries:settings.max_entries,maxTotal:settings.max_total_bytes,ttl:settings.ttl_seconds
+        bytes, version:verifiedVersion, maxEntries:settings.max_entries,maxTotal:settings.max_total_bytes,ttl:settings.ttl_seconds
       });
       if (nav) {
         const handle={remove:nav.cancel};
@@ -168,8 +179,9 @@
 
   document.addEventListener('next-rust:navigation:after',()=>{
     for(const timer of hoverTimers.values())clearTimeout(timer);
-    hoverTimers.clear();pending.clear();clearSpeculation();
-    ++epoch;manifestPromise=undefined;manifest=undefined;allowed=undefined;sizes=undefined;
+    hoverTimers.clear();pending.clear();clearIntents();
+    // Retain completed documents and the allowlist across compatible shell
+    // navigations. The background revision timer invalidates both together.
   });
   if (settings.viewport && 'IntersectionObserver' in window) {
     const observer = new IntersectionObserver(entries => entries.forEach(entry => {

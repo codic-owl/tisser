@@ -46,6 +46,7 @@ impl FileStamp {
 pub(crate) struct CacheEntry {
     pub etag: HeaderValue,
     pub control: HeaderValue,
+    pub html: bool,
     path: PathBuf,
     stamp: FileStamp,
 }
@@ -122,6 +123,7 @@ pub(crate) struct Snapshot {
     pub(crate) static_json: BTreeMap<String, String>,
     entries: BTreeMap<String, CacheEntry>,
     compressed: BTreeSet<String>,
+    prefetch_version: Option<HeaderValue>,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -141,6 +143,7 @@ impl Default for Snapshot {
             static_json: BTreeMap::new(),
             entries: BTreeMap::new(),
             compressed: BTreeSet::new(),
+            prefetch_version: None,
         }
     }
 }
@@ -179,11 +182,12 @@ impl Snapshot {
         let compression = config.compression.enabled;
         let gzip = compression && config.compression.gzip;
         let brotli = compression && config.compression.brotli;
+        let prefetch_enabled = config.prefetch.enabled;
         let config = &config.cache;
 
         let mut pages = BTreeSet::new();
         let mut compressed = BTreeSet::new();
-        let entries = files
+        let entries: BTreeMap<String, CacheEntry> = files
             .filter_map(
                 |(name, hash, immutable, html, page, verified_stamp, sidecar)| {
                     if !trailing_slash
@@ -234,6 +238,7 @@ impl Snapshot {
                         CacheEntry {
                             etag,
                             control,
+                            html,
                             path,
                             stamp,
                         },
@@ -241,6 +246,21 @@ impl Snapshot {
                 },
             )
             .collect();
+        // The no-store revision document belongs to this pinned, checked
+        // publication. Static HTML may carry this token for application-level
+        // speculative revalidation, independently of HTTP cache freshness.
+        let prefetch_version = (prefetch_enabled && config.enabled)
+            .then(|| entries.get(crate::prefetch::VERSION_PATH))
+            .flatten()
+            .filter(|entry| entry.current())
+            .and_then(|_| fs::read_to_string(dist.join(crate::prefetch::VERSION_PATH)).ok())
+            .filter(|value| {
+                value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+            .and_then(|value| HeaderValue::from_str(&value).ok());
         Self {
             enabled: config.enabled,
             trailing_slash,
@@ -257,7 +277,15 @@ impl Snapshot {
             static_json: BTreeMap::new(),
             entries,
             compressed,
+            prefetch_version,
         }
+    }
+
+    pub(crate) fn prefetch_version(&self) -> Option<&HeaderValue> {
+        self.entries
+            .get(crate::prefetch::VERSION_PATH)
+            .filter(|entry| entry.current())?;
+        self.prefetch_version.as_ref()
     }
     pub(crate) fn apply_security(&self, headers: &mut HeaderMap) {
         for (name, value) in &self.security_headers {

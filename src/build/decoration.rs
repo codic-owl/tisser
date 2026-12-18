@@ -125,6 +125,9 @@ impl<'a> Decoration<'a> {
                 self.images,
             )?;
         }
+        if surface.document() {
+            html = images::hoist_placeholder_styles(html)?;
+        }
         (html, output.assets) = assets::rewrite_html(
             html,
             self.base,
