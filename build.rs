@@ -31,6 +31,7 @@ fn main() {
         "src/assets.rs",
         "src/htmx.rs",
         "src/prefetch.rs",
+        "src/prefetch.js",
         "src/navigation.rs",
         "src/navigation.js",
         "src/deferred.rs",

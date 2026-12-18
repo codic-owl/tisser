@@ -169,7 +169,10 @@ pub(crate) fn decorate(
     };
     let mut head = metadata.map_or_else(String::new, Metadata::tags);
     if opted.enabled(prefetch) {
-        head.push_str(&format!("<script src=\"/{SCRIPT_PATH}\" defer></script>\n"));
+        let script_revision = crate::build::digest(include_bytes!("prefetch.js"));
+        head.push_str(&format!(
+            "<script src=\"/{SCRIPT_PATH}?v={script_revision}\" defer></script>\n"
+        ));
     }
     if head.is_empty() {
         return Ok((html, opted));

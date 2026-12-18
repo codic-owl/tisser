@@ -63,7 +63,9 @@ pub(super) async fn request(
     request.extensions_mut().insert(published.clone());
     let revalidate_prefetch = matches!(
         request.uri().path().trim_start_matches('/'),
-        crate::prefetch::VERSION_PATH | crate::prefetch::MANIFEST_PATH
+        crate::prefetch::VERSION_PATH
+            | crate::prefetch::MANIFEST_PATH
+            | crate::prefetch::SCRIPT_PATH
     );
     let security = &published.files.security;
     let method = request.method().clone();

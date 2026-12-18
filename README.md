@@ -911,9 +911,11 @@ eviction and background invalidation. A click can reuse its entry locally
 while the publication token remains known. Set `revalidate_on_click=true`
 when every prefetched click must check the server first. Private, no-store and
 explicit no-cache responses cannot use this version-bound cache.
-Native serving returns the revision and manifest with `Cache-Control: no-store`;
-configure equivalent rules on external hosts for `/_next-rust/prefetch-version.txt`
-and `/_next-rust/prefetch.json`. Browser-managed native prefetch caches and
+Native serving returns the revision, manifest and prefetch script with
+`Cache-Control: no-store`. The script URL includes a code revision to bypass
+cached older runtimes during upgrades. Configure equivalent rules on external
+hosts for `/_next-rust/prefetch-version.txt`, `/_next-rust/prefetch.json`
+and `/_next-rust/prefetch.js`. Browser-managed native prefetch caches and
 responses without the verified publication token follow HTTP freshness. In Chromium-compatible browsers, native document [Speculation Rules](https://developer.mozilla.org/en-US/docs/Web/API/Speculation_Rules_API) allow genuine prefetch reuse; other browsers use `<link rel="prefetch">`. Browser cache policy and timing can still cause a normal request/revalidation. No custom SPA navigation or service worker; links work with JavaScript off. Trigger, connection, target or budget updates rebuild only generated prefetch assets; a link-mode change rerenders only pages whose script-inclusion decision changes. Disabling prefetch removes its generated files.
 
 ## Incremental caching

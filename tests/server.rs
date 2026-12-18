@@ -190,6 +190,8 @@ async fn slashless_canonical_pages_keep_static_outputs_and_cache_validators() {
         response.headers()[header::CACHE_CONTROL],
         "public, max-age=0, must-revalidate"
     );
+    let script_response = get("/_next-rust/prefetch.js?v=example").await.unwrap();
+    assert_eq!(script_response.headers()[header::CACHE_CONTROL], "no-store");
     let version_response = get("/_next-rust/prefetch-version.txt").await.unwrap();
     assert_eq!(
         version_response.headers()[header::CACHE_CONTROL],
