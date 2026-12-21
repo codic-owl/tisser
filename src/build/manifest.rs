@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::ErrorKind,
+    io::{BufReader, ErrorKind},
     path::Path,
     sync::Arc,
 };
@@ -136,16 +136,17 @@ impl Manifest {
     }
 
     pub(super) fn load(path: &Path) -> Result<Self> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 return Ok(Self::empty());
             }
             Err(e) => return Err(e).context("read build manifest"),
         };
-        let manifest: Self = serde_json::from_slice(&bytes).context(
-            "invalid build manifest (back up and remove .next-rust/manifest.json to recover)",
-        )?;
+        let manifest: Self = serde_json::from_reader(BufReader::with_capacity(64 * 1024, file))
+            .context(
+                "invalid build manifest (back up and remove .next-rust/manifest.json to recover)",
+            )?;
         ensure!(
             manifest.version == MANIFEST_VERSION,
             "unsupported build manifest version"

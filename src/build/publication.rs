@@ -2,7 +2,9 @@
 //! Its sibling manifest belongs to the same generation and is never served.
 use super::{
     MANIFEST_NAME,
-    filesystem::{ensure_directory, reject_symlink, relative_name, write_atomic},
+    filesystem::{
+        ensure_directory, reject_symlink, relative_name, write_atomic, write_json_atomic,
+    },
     manifest::{Entry, Manifest},
 };
 use crate::file_index::Stamp;
@@ -261,31 +263,27 @@ impl Stage {
         self,
         root: &Path,
         old_output: &Path,
-        old: &Manifest,
+        old: Manifest,
         next: &Manifest,
         timings: &mut super::reports::PublicationTimings,
     ) -> Result<PathBuf> {
         let started = Instant::now();
-        write_atomic(
-            &self.directory.path().join(MANIFEST_NAME),
-            &serde_json::to_vec(next)?,
-            false,
-        )?;
+        let old_empty = old.entries.is_empty();
         let public = root.join("dist");
         let target = self.output.strip_prefix(root)?;
         let legacy = if generation_dir(old_output).is_none() {
             // Migrate an ordinary dist directory by atomically exchanging it
             // with the new link, preserving the original as the previous generation.
             let previous = new_generation(root)?;
-            write_atomic(
-                &previous.path().join(MANIFEST_NAME),
-                &serde_json::to_vec(old)?,
-                false,
-            )?;
+            write_json_atomic(&previous.path().join(MANIFEST_NAME), &old, false)?;
             Some(previous)
         } else {
             None
         };
+        // The previous managed generation already owns its manifest. Retire
+        // the in-memory old entries before serializing the new generation.
+        drop(old);
+        write_json_atomic(&self.directory.path().join(MANIFEST_NAME), next, false)?;
         let previous = legacy
             .as_ref()
             .map(TempDir::path)
@@ -309,7 +307,7 @@ impl Stage {
         timings.sync = started.elapsed();
         if let Some(previous) = &legacy {
             let link = previous.path().join("dist");
-            if old.entries.is_empty() && fs::read_dir(&public)?.next().is_none() {
+            if old_empty && fs::read_dir(&public)?.next().is_none() {
                 // An empty first-build directory has no published site to
                 // exchange. This path also permits fresh builds on filesystems
                 // that support link replacement but not directory exchange.

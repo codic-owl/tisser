@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{ErrorKind, Write},
+    io::{BufWriter, ErrorKind, Write},
     path::{Component, Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -185,6 +185,15 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], public: bool) -> Result<()
         Ok(())
     })
 }
+pub(super) fn write_json_atomic(path: &Path, value: &impl Serialize, public: bool) -> Result<()> {
+    atomic_write(path, public, |file| {
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+        Ok(())
+    })
+}
+
 pub(super) fn write_asset_atomic(
     path: &Path,
     asset: &crate::file_index::AssetData,
@@ -238,4 +247,34 @@ pub(super) fn remove_output(dist: &Path, name: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::ser::{Error, SerializeSeq};
+
+    #[test]
+    fn streamed_json_is_exact_and_serialization_failure_preserves_the_file() {
+        struct Broken;
+        impl Serialize for Broken {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element(&"x".repeat(128 * 1024))?;
+                Err(S::Error::custom("interrupted serialization"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        let manifest = serde_json::json!({"entry": ["text", 123], "long": "x".repeat(128 * 1024)});
+        write_json_atomic(&path, &manifest, false).unwrap();
+        let expected = serde_json::to_vec(&manifest).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        assert!(write_json_atomic(&path, &Broken, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), expected);
+    }
 }

@@ -3,7 +3,7 @@
 //! the corresponding site generation becomes active.
 use super::{
     MANIFEST_NAME, MANIFEST_VERSION,
-    filesystem::{digest, ensure_directory, reject_symlink, write_atomic},
+    filesystem::{digest, ensure_directory, reject_symlink, safe_relative, write_atomic},
     manifest::StaticRow,
     publication,
     reports::{BuildMode, CollectionCounts},
@@ -377,10 +377,45 @@ fn store_payload(directory: &Path, data: &Value) -> Result<String> {
 #[derive(Deserialize)]
 struct CollectionReferences {
     version: u32,
-    #[serde(rename = "entries")]
-    _entries: serde::de::IgnoredAny,
+    #[serde(rename = "entries", deserialize_with = "validate_output_index")]
+    _entries: (),
+    #[serde(
+        default,
+        rename = "private_entries",
+        deserialize_with = "validate_output_index"
+    )]
+    _private_entries: (),
     #[serde(default)]
     collections: Checkpoints,
+}
+
+fn validate_output_index<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<(), D::Error> {
+    struct OutputIndex;
+
+    impl<'de> serde::de::Visitor<'de> for OutputIndex {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an output manifest map")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<(), M::Error> {
+            while let Some(path) = map.next_key::<String>()? {
+                if !safe_relative(&path) {
+                    return Err(serde::de::Error::custom("invalid output in build manifest"));
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+
+    deserializer.deserialize_map(OutputIndex)
 }
 
 fn collection_references(path: &Path) -> Result<Checkpoints> {
@@ -489,6 +524,9 @@ mod tests {
         let original = fs::read(&leased).unwrap();
         for malformed in [
             b"{".to_vec(),
+            serde_json::to_vec(&json!({"version": MANIFEST_VERSION, "entries": null})).unwrap(),
+            serde_json::to_vec(&json!({"version": MANIFEST_VERSION, "entries": {"../bad": {}}}))
+                .unwrap(),
             serde_json::to_vec(&json!({"version": MANIFEST_VERSION + 1, "entries": {}})).unwrap(),
             serde_json::to_vec(&json!({
                 "version": MANIFEST_VERSION,

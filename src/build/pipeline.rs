@@ -412,18 +412,9 @@ struct BuildEvaluation<'a> {
 
 impl BuildEvaluation<'_> {
     fn evaluate_plans(&self, plans: &Plans) -> Result<Vec<(String, Outcome)>> {
-        let mut outcomes: Vec<(String, Outcome)> = self.pool.install(|| {
-            plans
-                .par_iter()
-                .filter(|(_, plan)| plan.kind != Kind::Image)
-                .map(|(path, plan)| {
-                    self.context
-                        .evaluate(path, plan, self.old.entries.get(path), &mut None)
-                        .map(|result| (path.clone(), result))
-                        .with_context(|| format!("build {path}"))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
+        // Large image decoders need temporary pixel buffers. Finish image
+        // groups before accumulating the page outcomes to reduce their peak.
+        let mut image_outcomes = Vec::new();
         // Keep at most one decoded source in memory. Decode it only if a variant
         // misses the cache; all its other dirty widths share that decode.
         let mut image_groups: BTreeMap<&str, Vec<(&String, &Plan)>> = BTreeMap::new();
@@ -442,10 +433,23 @@ impl BuildEvaluation<'_> {
                     .context
                     .evaluate(path, plan, self.old.entries.get(*path), &mut decoded)
                     .with_context(|| format!("build image {path}"))?;
-                outcomes.push(((*path).clone(), outcome));
+                image_outcomes.push(((*path).clone(), outcome));
             }
         }
 
+        let mut outcomes: Vec<(String, Outcome)> = self.pool.install(|| {
+            plans
+                .par_iter()
+                .filter(|(_, plan)| plan.kind != Kind::Image)
+                .map(|(path, plan)| {
+                    self.context
+                        .evaluate(path, plan, self.old.entries.get(path), &mut None)
+                        .map(|result| (path.clone(), result))
+                        .with_context(|| format!("build {path}"))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        outcomes.extend(image_outcomes);
         Ok(outcomes)
     }
 

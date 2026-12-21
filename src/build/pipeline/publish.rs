@@ -169,6 +169,7 @@ impl EvaluatedBuild {
             && private_built.is_empty()
             && manifest_digest(&old)? == manifest_digest(&manifest)?;
         let (output, lease) = if unchanged {
+            drop(old);
             let lease = publication::lease(&previous_output)?;
             (previous_output, lease)
         } else {
@@ -246,14 +247,13 @@ impl EvaluatedBuild {
             let output = stage.commit(
                 &lifecycle.root,
                 &previous_output,
-                &old,
+                old,
                 &manifest,
                 &mut timings,
             )?;
             report.publication = Some(timings);
             (output, lease)
         };
-        drop(old);
         drop(spool);
         // Runtime images are a derived cache, recoverable on the next build.
         // The static publication is already complete.
