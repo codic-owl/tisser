@@ -10,7 +10,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -78,28 +78,30 @@ struct LazySource {
     fingerprint: Fingerprint,
     limit: Option<u64>,
 }
+enum AssetSource {
+    Memory(Arc<[u8]>),
+    File(LazySource),
+}
+
 pub(crate) struct AssetData {
     size: u64,
-    bytes: Mutex<Option<Arc<[u8]>>>,
-    source: Option<LazySource>,
+    source: AssetSource,
 }
 impl AssetData {
     pub fn memory(bytes: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
             size: bytes.len() as u64,
-            bytes: Mutex::new(Some(Arc::from(bytes))),
-            source: None,
+            source: AssetSource::Memory(Arc::from(bytes)),
         })
     }
     pub fn len(&self) -> u64 {
         self.size
     }
     pub fn bytes(&self) -> Result<Arc<[u8]>> {
-        let mut cached = self.bytes.lock().expect("asset bytes lock");
-        if let Some(bytes) = cached.as_ref() {
-            return Ok(Arc::clone(bytes));
-        }
-        let source = self.source.as_ref().expect("lazy asset source");
+        let source = match &self.source {
+            AssetSource::Memory(bytes) => return Ok(Arc::clone(bytes)),
+            AssetSource::File(source) => source,
+        };
         ensure!(
             Stamp::read(&source.path) == source.fingerprint.stamp,
             "asset changed during build: {}",
@@ -117,18 +119,20 @@ impl AssetData {
             "asset changed during build: {}",
             source.path.display()
         );
-        let bytes: Arc<[u8]> = Arc::from(bytes);
-        *cached = Some(bytes.clone());
-        Ok(bytes)
+        // File-backed assets may include hundreds of large image sources.
+        // Each transformation owns its verified bytes only until it finishes.
+        Ok(Arc::from(bytes))
     }
     /// Materialize a passthrough asset directly into a temporary output file.
     /// Only transformations that need the entire source call bytes().
     pub fn write_to(&self, mut writer: impl Write) -> Result<String> {
-        if let Some(bytes) = self.bytes.lock().expect("asset bytes lock").clone() {
-            writer.write_all(&bytes)?;
-            return Ok(crate::build::digest(&bytes));
-        }
-        let source = self.source.as_ref().expect("file asset source");
+        let source = match &self.source {
+            AssetSource::Memory(bytes) => {
+                writer.write_all(bytes)?;
+                return Ok(crate::build::digest(bytes));
+            }
+            AssetSource::File(source) => source,
+        };
         ensure!(
             Stamp::read(&source.path) == source.fingerprint.stamp,
             "asset changed during build: {}",
@@ -250,8 +254,7 @@ pub(crate) fn discover(
         }
         let data = Arc::new(AssetData {
             size,
-            bytes: Mutex::new(None),
-            source: Some(LazySource {
+            source: AssetSource::File(LazySource {
                 path: path.to_owned(),
                 label: label.to_owned(),
                 fingerprint: old.clone(),
@@ -276,8 +279,7 @@ pub(crate) fn discover(
     };
     let data = Arc::new(AssetData {
         size,
-        bytes: Mutex::new(None),
-        source: Some(LazySource {
+        source: AssetSource::File(LazySource {
             path: path.to_owned(),
             label: label.to_owned(),
             fingerprint: fp.clone(),
@@ -375,12 +377,21 @@ mod tests {
         fs::write(&path, &original).unwrap();
         let (asset, hash, indexed) = discover(&path, "ordinary.bin", None, None, false).unwrap();
         assert!(!indexed);
-        assert!(asset.bytes.lock().unwrap().is_none());
+        assert!(matches!(&asset.source, AssetSource::File(_)));
         let mut written = Vec::new();
         assert_eq!(asset.write_to(&mut written).unwrap(), hash.hash);
         assert_eq!(written, original);
-        assert!(asset.bytes.lock().unwrap().is_none());
+        let inspected = asset.bytes().unwrap();
+        assert_eq!(inspected.as_ref(), original);
+        let weak = Arc::downgrade(&inspected);
+        drop(inspected);
+        assert!(
+            weak.upgrade().is_none(),
+            "file bytes retained by asset plan"
+        );
+        assert_eq!(asset.bytes().unwrap().as_ref(), original);
         fs::write(&path, vec![43u8; original.len()]).unwrap();
+        assert!(asset.bytes().is_err());
         assert!(asset.write_to(io::sink()).is_err());
     }
 }

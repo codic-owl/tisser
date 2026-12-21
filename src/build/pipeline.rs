@@ -54,9 +54,7 @@ pub(super) fn run(
     let mut report = if lifecycle.options.publish {
         evaluated.publish(builder, lifecycle)?
     } else {
-        let (mut report, _, _) = evaluated.summarize()?;
-        report.validation_only = true;
-        report
+        evaluated.validation_report()?
     };
     report.timings = BuildTimings {
         prepare,

@@ -2,9 +2,9 @@
 //! content-addressed private data; speculative writes are unreferenced until
 //! the corresponding site generation becomes active.
 use super::{
-    MANIFEST_NAME,
+    MANIFEST_NAME, MANIFEST_VERSION,
     filesystem::{digest, ensure_directory, reject_symlink, write_atomic},
-    manifest::{Manifest, StaticRow},
+    manifest::StaticRow,
     publication,
     reports::{BuildMode, CollectionCounts},
 };
@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::BufReader,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -370,6 +371,39 @@ fn store_payload(directory: &Path, data: &Value) -> Result<String> {
     Ok(hash)
 }
 
+// Pruning only needs collection references. Reading the full manifest here
+// duplicates all of its output entries, link facts and inventories while the
+// published manifest is still in memory. Stream past those unrelated fields.
+#[derive(Deserialize)]
+struct CollectionReferences {
+    version: u32,
+    #[serde(rename = "entries")]
+    _entries: serde::de::IgnoredAny,
+    #[serde(default)]
+    collections: Checkpoints,
+}
+
+fn collection_references(path: &Path) -> Result<Checkpoints> {
+    reject_symlink(path)?;
+    let file = fs::File::open(path)
+        .with_context(|| format!("open collection manifest {}", path.display()))?;
+    let manifest: CollectionReferences = serde_json::from_reader(BufReader::new(file))
+        .with_context(|| format!("read collection references from {}", path.display()))?;
+    ensure!(
+        manifest.version == MANIFEST_VERSION,
+        "unsupported build manifest version"
+    );
+    // Refuse to prune if a retained generation has a malformed checkpoint.
+    // Every retained reference must be accounted for before deleting blobs.
+    for checkpoint in manifest.collections.values() {
+        ensure!(
+            checkpoint.rows.values().all(|row| valid_hash(&row.payload)),
+            "invalid collection payload reference"
+        );
+    }
+    Ok(manifest.collections)
+}
+
 /// Run after publication and generation reaping, preserving every payload
 /// referenced by the current, previous or still-leased generation.
 pub(super) fn prune(root: &Path) -> Result<()> {
@@ -390,11 +424,9 @@ pub(super) fn prune(root: &Path) -> Result<()> {
         {
             continue;
         }
-        let manifest = item.path().join(MANIFEST_NAME);
-        reject_symlink(&manifest)?;
-        let manifest = Manifest::load(&manifest)?;
-        for checkpoint in manifest.collections.values() {
-            keep.extend(checkpoint.rows.values().map(|row| row.payload.clone()));
+        let collections = collection_references(&item.path().join(MANIFEST_NAME))?;
+        for checkpoint in collections.into_values() {
+            keep.extend(checkpoint.rows.into_values().map(|row| row.payload));
         }
     }
     for item in fs::read_dir(directory)? {
@@ -412,4 +444,75 @@ pub(super) fn prune(root: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pruning_keeps_all_generation_references_and_reclaims_only_unused_payloads() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join(".next-rust");
+        let directory = cache.join(DIRECTORY);
+        fs::create_dir_all(&directory).unwrap();
+        let hashes = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+        for hash in &hashes {
+            fs::write(directory.join(format!("{hash}.json")), "{}").unwrap();
+        }
+
+        for (generation, hash) in [("gen-active", &hashes[0]), ("gen-leased", &hashes[1])] {
+            let path = cache.join("generations").join(generation);
+            fs::create_dir_all(&path).unwrap();
+            let manifest = json!({
+                "version": MANIFEST_VERSION,
+                "entries": {},
+                "collections": {
+                    "items/[id]": {
+                        "version": CACHE_VERSION,
+                        "source_revision": "1",
+                        "rows": {
+                            "item": {"params": {"id": "item"}, "revision": "1", "payload": hash}
+                        }
+                    }
+                }
+            });
+            fs::write(
+                path.join(MANIFEST_NAME),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let leased = cache.join("generations/gen-leased").join(MANIFEST_NAME);
+        let original = fs::read(&leased).unwrap();
+        for malformed in [
+            b"{".to_vec(),
+            serde_json::to_vec(&json!({"version": MANIFEST_VERSION + 1, "entries": {}})).unwrap(),
+            serde_json::to_vec(&json!({
+                "version": MANIFEST_VERSION,
+                "entries": {},
+                "collections": {"invalid": {"version": CACHE_VERSION}}
+            }))
+            .unwrap(),
+        ] {
+            fs::write(&leased, malformed).unwrap();
+            assert!(prune(root.path()).is_err());
+            assert!(
+                hashes
+                    .iter()
+                    .all(|hash| directory.join(format!("{hash}.json")).is_file())
+            );
+        }
+
+        fs::write(&leased, original).unwrap();
+        prune(root.path()).unwrap();
+        assert!(
+            hashes[..2]
+                .iter()
+                .all(|hash| directory.join(format!("{hash}.json")).is_file())
+        );
+        assert!(!directory.join(format!("{}.json", hashes[2])).exists());
+    }
 }

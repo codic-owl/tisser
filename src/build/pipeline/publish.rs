@@ -26,10 +26,13 @@ use std::{
     time::Instant,
 };
 
-type ManifestEntries = BTreeMap<String, Entry>;
+struct CollectedEntries {
+    entries: BTreeMap<String, Entry>,
+    built: BTreeSet<String>,
+}
 
 impl EvaluatedBuild {
-    pub(super) fn summarize(&self) -> Result<(BuildReport, ManifestEntries, ManifestEntries)> {
+    fn summarize(&mut self) -> Result<(BuildReport, CollectedEntries, CollectedEntries)> {
         let prepare = &self.prepared;
         let mut warnings = self.warnings.clone();
         warnings.extend(prepare.resolved_redirects.warnings.clone());
@@ -58,7 +61,7 @@ impl EvaluatedBuild {
             &prepare.previous_output,
             &prepare.old.entries,
             &prepare.plans,
-            &self.outcomes,
+            std::mem::take(&mut self.outcomes),
             &prepare.config,
             prepare.fast_index,
             &mut report,
@@ -68,7 +71,7 @@ impl EvaluatedBuild {
             &prepare.previous_private,
             &prepare.old.private_entries,
             &prepare.private_plans,
-            &self.private_outcomes,
+            std::mem::take(&mut self.private_outcomes),
             &prepare.config,
             prepare.fast_index,
             &mut private_report,
@@ -81,17 +84,30 @@ impl EvaluatedBuild {
         Ok((report, entries, private_entries))
     }
 
+    pub(super) fn validation_report(mut self) -> Result<BuildReport> {
+        let (mut report, _, _) = self.summarize()?;
+        report.validation_only = true;
+        Ok(report)
+    }
+
     pub(super) fn publish(
-        self,
+        mut self,
         builder: &Builder,
         lifecycle: &BuildContext,
     ) -> Result<BuildReport> {
-        let (mut report, entries, private_entries) = self.summarize()?;
+        let (
+            mut report,
+            CollectedEntries { entries, built },
+            CollectedEntries {
+                entries: private_entries,
+                built: private_built,
+            },
+        ) = self.summarize()?;
         let Self {
             prepared,
             spool,
-            outcomes,
-            private_outcomes,
+            outcomes: _,
+            private_outcomes: _,
             warnings: _,
             checked_pages: _,
             indexed_outputs: _,
@@ -110,8 +126,14 @@ impl EvaluatedBuild {
             assets,
             resolved_redirects,
             inventories,
+            plans,
+            private_plans,
             ..
         } = prepared;
+        // Evaluation has finished. Only the new entries and output paths
+        // are needed during staging, not the render plans or source payloads.
+        drop(plans);
+        drop(private_plans);
         let PreparedAssets {
             input_index,
             indexed_assets: _,
@@ -143,23 +165,17 @@ impl EvaluatedBuild {
             collections,
         };
         let unchanged = previous_output != lifecycle.output_dir
-            && outcomes
-                .iter()
-                .all(|(_, outcome)| matches!(outcome, Outcome::Reused(_)))
-            && private_outcomes
-                .iter()
-                .all(|(_, outcome)| matches!(outcome, Outcome::Reused(_)))
+            && built.is_empty()
+            && private_built.is_empty()
             && manifest_digest(&old)? == manifest_digest(&manifest)?;
         let (output, lease) = if unchanged {
             let lease = publication::lease(&previous_output)?;
             (previous_output, lease)
         } else {
             let stage_start = Instant::now();
-            let replaced: BTreeSet<_> = outcomes
+            let replaced: BTreeSet<_> = built
                 .iter()
-                .filter_map(|(path, outcome)| {
-                    matches!(outcome, Outcome::Built(_, _)).then_some(path.as_str())
-                })
+                .map(String::as_str)
                 .chain(
                     old.entries
                         .keys()
@@ -180,31 +196,22 @@ impl EvaluatedBuild {
             {
                 remove_output(stage.output(), path)?;
             }
-            for (path, outcome) in outcomes {
-                if let Outcome::Built(_, _) = outcome {
-                    let target = stage.output().join(&path);
-                    fs::create_dir_all(target.parent().context("staged output parent")?)?;
-                    fs::rename(spool.path().join("public").join(&path), &target)
-                        .with_context(|| format!("stage output {path}"))?;
-                }
+            for path in built {
+                let target = stage.output().join(&path);
+                fs::create_dir_all(target.parent().context("staged output parent")?)?;
+                fs::rename(spool.path().join("public").join(&path), &target)
+                    .with_context(|| format!("stage output {path}"))?;
             }
             if !manifest.private_entries.is_empty() {
                 let private = stage.create_private_output()?;
-                for (path, outcome) in private_outcomes {
-                    let target = private.join(&path);
+                for (path, entry) in &mut manifest.private_entries {
+                    let target = private.join(path);
                     fs::create_dir_all(target.parent().context("private output parent")?)?;
-                    match outcome {
-                        Outcome::Built(_, _) => {
-                            fs::rename(spool.path().join("private").join(&path), &target)?
-                        }
-                        Outcome::Reused(_) => {
-                            fs::copy(previous_private.join(&path), &target)?;
-                        }
+                    if private_built.contains(path) {
+                        fs::rename(spool.path().join("private").join(path), &target)?;
+                    } else {
+                        fs::copy(previous_private.join(path), &target)?;
                     }
-                    let entry = manifest
-                        .private_entries
-                        .get_mut(&path)
-                        .context("private output manifest")?;
                     ensure!(
                         verify_existing(&target, entry, false)?.is_some(),
                         "private output changed while staging"
@@ -246,6 +253,8 @@ impl EvaluatedBuild {
             report.publication = Some(timings);
             (output, lease)
         };
+        drop(old);
+        drop(spool);
         // Runtime images are a derived cache, recoverable on the next build.
         // The static publication is already complete.
         let inventory = match builder.runtime_images.configure(
@@ -291,6 +300,7 @@ impl EvaluatedBuild {
             }),
             inventory,
         );
+        drop(manifest);
         if let Err(error) = publication::maintain(&lifecycle.root, &output)
             .and_then(|()| collection_cache::prune(&lifecycle.root))
             .and_then(|()| prune_derived_cache(&lifecycle.root, "font-cache", &["woff2", "sha"]))
@@ -308,14 +318,15 @@ fn collect_entries(
     dist: &Path,
     old: &BTreeMap<String, Entry>,
     plans: &Plans,
-    outcomes: &[(String, Outcome)],
+    outcomes: Vec<(String, Outcome)>,
     config: &Config,
     fast_index: bool,
     report: &mut BuildReport,
-) -> Result<BTreeMap<String, Entry>> {
+) -> Result<CollectedEntries> {
     // Remove ONLY outputs owned by the previous manifest. Never remove the
     // whole output directory or a directory recursively.
     let mut entries = BTreeMap::new();
+    let mut built = BTreeSet::new();
     let now = http_cache::now_seconds();
     for (path, entry) in old {
         if !plans.contains_key(path) {
@@ -342,18 +353,19 @@ fn collect_entries(
         let mut entry = match outcome {
             Outcome::Reused(entry) => {
                 report.counts(entry.kind).reused += 1;
-                entry.clone()
+                entry
             }
             Outcome::Built(entry, reason) => {
                 report.counts(entry.kind).built += 1;
-                *report.rebuild_reasons.entry(*reason).or_default() += 1;
-                entry.clone()
+                *report.rebuild_reasons.entry(reason).or_default() += 1;
+                built.insert(path.clone());
+                entry
             }
         };
         entry.retired_at = None;
-        entries.insert(path.clone(), entry);
+        entries.insert(path, entry);
     }
-    Ok(entries)
+    Ok(CollectedEntries { entries, built })
 }
 
 // Compare manifests without allocating two complete serialized copies.
