@@ -534,3 +534,48 @@ fn actual_cli_check_skip_and_cold_fixture_render_do_not_publish() {
     assert!(p.join("dist/index.html").exists());
     assert!(!p.join("dist/live/index.html").exists());
 }
+
+#[test]
+fn build_memory_limit_cli_rejects_oversized_work_without_publication() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    write(root, "app/page.html", "previous");
+    build(root);
+    let previous = fs::canonicalize(root.join("dist")).unwrap();
+    write(root, "app/page.html", "next");
+    let run = |limit: &str| {
+        Command::new(env!("CARGO_BIN_EXE_tiss"))
+            .arg("--site")
+            .arg(root)
+            .args(["build", "--memory-limit", limit])
+            .output()
+            .unwrap()
+    };
+    let failed = run("1B");
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("build memory budget"));
+    assert_eq!(fs::canonicalize(root.join("dist")).unwrap(), previous);
+    assert_eq!(read(root, "dist/index.html"), "previous");
+    let success = run("256MiB");
+    assert!(
+        success.status.success(),
+        "{}",
+        String::from_utf8_lossy(&success.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&success.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("Resources "))
+        .unwrap();
+    let limit = line
+        .split("workers, ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!((1..=256).contains(&limit));
+    assert_eq!(read(root, "dist/index.html"), "next");
+}

@@ -11,11 +11,13 @@ use super::{
         Discovery, content_base, discover_pages, insert_generated, insert_plan, path_conflicts,
         read_indexed_templates, validate_output_paths, validate_route_data,
     },
-    evaluation::{Evaluation, Outcome},
-    filesystem::{digest, ensure_directory, reject_symlink, verify_existing},
-    manifest::{Input, Kind, Manifest, Plan, Plans, RouteMetadata, Sources},
+    evaluation::{Decision, Evaluation, Outcome},
+    filesystem::{ensure_directory, reject_symlink, write_compressed_atomic},
+    manifest::{Entry, Input, Kind, Manifest, Plan, Plans, RouteMetadata, Sources},
     publication, render_tests,
+    renderer::TemplateCache,
     reports::{BuildContext, BuildMode, BuildReport, BuildTimings, CollectionCounts},
+    resources::MIB,
     runtime::{RuntimeRoute, RuntimeSite, validate_runtime_output},
 };
 use crate::{
@@ -46,13 +48,24 @@ pub(super) fn run(
 ) -> Result<BuildReport> {
     let start = Instant::now();
     let prepared = PreparedBuild::prepare(lifecycle, &builder.hooks, runtime)?;
+    lifecycle
+        .resources
+        .require_memory(1, "evaluate prepared build")?;
     let prepare = start.elapsed();
     let start = Instant::now();
-    let evaluated = prepared.evaluate(lifecycle)?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(lifecycle.resources.workers())
+        .build()?;
+    let evaluated = prepared.evaluate(lifecycle, &pool)?;
+    let details = evaluated.details.clone();
+    let template_loads = evaluated.template_loads;
     let render = start.elapsed();
     let start = Instant::now();
     let mut report = if lifecycle.options.publish {
-        evaluated.publish(builder, lifecycle)?
+        lifecycle
+            .resources
+            .require_memory(1, "publish evaluated build")?;
+        pool.install(|| evaluated.publish(builder, lifecycle))?
     } else {
         evaluated.validation_report()?
     };
@@ -60,7 +73,9 @@ pub(super) fn run(
         prepare,
         render,
         publish: start.elapsed(),
+        ..details
     };
+    report.template_loads = template_loads;
     Ok(report)
 }
 
@@ -109,6 +124,12 @@ impl PreparedBuild {
             ensure_directory(&dist, true)?;
             None
         };
+        if let Some(path) = publication::manifest_path(root, &dist)? {
+            let bytes = fs::metadata(path)?.len();
+            lifecycle
+                .resources
+                .require_memory(bytes.saturating_mul(3), "read previous build manifest")?;
+        }
         let old = publication::load_manifest(root, &dist)?;
         ensure!(
             old.private_entries.is_empty() || publication::private_output(&dist).is_some(),
@@ -179,8 +200,13 @@ impl PreparedBuild {
         } else {
             hooks
         };
-        let mut collections =
-            collection_cache::BuildCollections::new(&lifecycle.cache_dir, &old.collections, mode);
+        let mut collections = collection_cache::BuildCollections::new(
+            &lifecycle.cache_dir,
+            &old.collections,
+            mode,
+            fast_index,
+            &lifecycle.resources,
+        );
         let (mut plans, private_plans, route_metadata, runtime_routes) = discover_pages(
             &app,
             &sources,
@@ -285,10 +311,17 @@ impl PreparedBuild {
         })
     }
 
-    fn evaluate(mut self, lifecycle: &BuildContext) -> Result<EvaluatedBuild> {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(8)))
-            .build()?;
+    fn evaluate(
+        mut self,
+        lifecycle: &BuildContext,
+        pool: &rayon::ThreadPool,
+    ) -> Result<EvaluatedBuild> {
+        let template_budget = (lifecycle.resources.available_memory_bytes()
+            / lifecycle.resources.workers() as u64
+            / 16)
+            .clamp(256 * 1024, 32 * MIB);
+        let templates = TemplateCache::new(&self.sources, template_budget);
+        let mut details = BuildTimings::default();
         let indexed_outputs = AtomicUsize::new(0);
         let spool = publication::render_spool(&lifecycle.cache_dir)?;
         let public_spool = spool.path().join("public");
@@ -298,6 +331,7 @@ impl PreparedBuild {
         let evaluation = BuildEvaluation {
             context: Evaluation {
                 sources: &self.sources,
+                templates: &templates,
                 public_env: &self.public_env,
                 images: &self.assets.image_catalog,
                 assets: &self.assets.asset_catalog,
@@ -315,6 +349,7 @@ impl PreparedBuild {
                 private: false,
             },
             pool,
+            resources: &lifecycle.resources,
             old: &self.old,
             config: &self.config,
             route_metadata: &self.route_metadata,
@@ -324,7 +359,13 @@ impl PreparedBuild {
         };
 
         // Evaluate before writing. A template error leaves the previous build intact.
-        let mut outcomes = evaluation.evaluate_plans(&self.plans)?;
+        let started = Instant::now();
+        let image_outcomes = evaluation.evaluate_images(&self.plans)?;
+        details.images = started.elapsed();
+        let started = Instant::now();
+        let mut outcomes =
+            evaluation.evaluate_non_images(&self.plans, &evaluation.context, &self.old.entries)?;
+        outcomes.extend(image_outcomes);
         let disabled_prefetch = crate::config::PrefetchConfig::default();
         let private_context = Evaluation {
             dist: &self.previous_private,
@@ -334,17 +375,14 @@ impl PreparedBuild {
             private: true,
             ..evaluation.context
         };
-        let mut private_outcomes = evaluation.pool.install(|| {
-            self.private_plans
-                .par_iter()
-                .map(|(path, plan)| {
-                    private_context
-                        .evaluate(path, plan, self.old.private_entries.get(path), &mut None)
-                        .map(|outcome| (path.clone(), outcome))
-                        .with_context(|| format!("build private {path}"))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
+        let mut private_outcomes = evaluation.evaluate_non_images(
+            &self.private_plans,
+            &private_context,
+            &self.old.private_entries,
+        )?;
+        details.pages = started.elapsed();
+        templates.release_idle();
+        let started = Instant::now();
         let mut warnings = evaluation.add_route_artifacts(&mut self.plans, &mut outcomes)?;
         let checked_pages = if lifecycle.options.check {
             let (count, check_warnings) = checks::validate(
@@ -359,6 +397,8 @@ impl PreparedBuild {
                     unmanaged: &self.unmanaged,
                 },
                 &mut outcomes,
+                pool,
+                &lifecycle.resources,
             )?;
             warnings.extend(check_warnings);
             if private_outcomes.is_empty() {
@@ -378,6 +418,8 @@ impl PreparedBuild {
                         unmanaged: &known_public,
                     },
                     &mut private_outcomes,
+                    pool,
+                    &lifecycle.resources,
                 )?;
                 warnings.extend(private_warnings);
                 count + private_count
@@ -385,7 +427,10 @@ impl PreparedBuild {
         } else {
             0
         };
+        details.checks = started.elapsed();
+        let started = Instant::now();
         evaluation.add_compression(&mut self.plans, &mut outcomes)?;
+        details.compression = started.elapsed();
         validate_output_paths(&self.plans)?;
         Ok(EvaluatedBuild {
             prepared: self,
@@ -394,6 +439,8 @@ impl PreparedBuild {
             private_outcomes,
             warnings,
             checked_pages,
+            details,
+            template_loads: templates.loads(),
             indexed_outputs: indexed_outputs.load(Ordering::Relaxed),
         })
     }
@@ -401,7 +448,8 @@ impl PreparedBuild {
 
 struct BuildEvaluation<'a> {
     context: Evaluation<'a>,
-    pool: rayon::ThreadPool,
+    pool: &'a rayon::ThreadPool,
+    resources: &'a super::BuildResources,
     old: &'a Manifest,
     config: &'a Config,
     route_metadata: &'a RouteMetadata,
@@ -411,46 +459,121 @@ struct BuildEvaluation<'a> {
 }
 
 impl BuildEvaluation<'_> {
-    fn evaluate_plans(&self, plans: &Plans) -> Result<Vec<(String, Outcome)>> {
-        // Large image decoders need temporary pixel buffers. Finish image
-        // groups before accumulating the page outcomes to reduce their peak.
-        let mut image_outcomes = Vec::new();
-        // Keep at most one decoded source in memory. Decode it only if a variant
-        // misses the cache; all its other dirty widths share that decode.
-        let mut image_groups: BTreeMap<&str, Vec<(&String, &Plan)>> = BTreeMap::new();
+    fn evaluate_images(&self, plans: &Plans) -> Result<Vec<(String, Outcome)>> {
+        // Image variants of one source share a decode. Admit independent source
+        // groups by estimated peak memory before evaluating pages.
+        let mut groups: BTreeMap<&str, Vec<_>> = BTreeMap::new();
         for (path, plan) in plans {
             if let Input::Image(variant) = &plan.input {
-                image_groups
+                let decision = self
+                    .context
+                    .decision(path, plan, self.old.entries.get(path))?;
+                groups
                     .entry(&variant.source_path)
                     .or_default()
-                    .push((path, plan));
+                    .push((path, plan, decision));
             }
         }
-        for group in image_groups.values() {
-            let mut decoded = None;
-            for (path, plan) in group {
-                let outcome = self
-                    .context
-                    .evaluate(path, plan, self.old.entries.get(*path), &mut decoded)
-                    .with_context(|| format!("build image {path}"))?;
-                image_outcomes.push(((*path).clone(), outcome));
-            }
-        }
+        let jobs = groups.into_iter().map(|(source, group)| {
+            let estimate = group
+                .iter()
+                .filter_map(|(_, plan, decision)| {
+                    if matches!(decision, Decision::Build(_))
+                        && let Input::Image(variant) = &plan.input
+                    {
+                        let pixels = self
+                            .context
+                            .images
+                            .get(source)
+                            .map_or(variant.generation.max_pixels, |info| {
+                                u64::from(info.width) * u64::from(info.height)
+                            });
+                        let output = u64::from(variant.info.width) * u64::from(variant.info.height);
+                        // Decoder scratch, decoded source, resize/encoding workspace,
+                        // compressed input and fixed encoder overhead.
+                        Some(
+                            pixels
+                                .saturating_mul(12)
+                                .saturating_add(output.saturating_mul(16))
+                                .saturating_add(variant.source_bytes())
+                                .saturating_add(16 * MIB),
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+            (group, estimate)
+        });
+        Ok(self
+            .resources
+            .map(self.pool, jobs, "decode/encode image source", |group| {
+                let mut decoded = None;
+                group
+                    .into_iter()
+                    .map(|(path, plan, decision)| {
+                        let result = match decision {
+                            Decision::Reused(entry) => Outcome::Reused(*entry),
+                            Decision::Build(reason) => self
+                                .context
+                                .build_dirty(path, plan, reason, &mut decoded)
+                                .with_context(|| format!("build image {path}"))?,
+                        };
+                        Ok((path.clone(), result))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
 
-        let mut outcomes: Vec<(String, Outcome)> = self.pool.install(|| {
+    fn evaluate_non_images(
+        &self,
+        plans: &Plans,
+        context: &Evaluation<'_>,
+        old: &BTreeMap<String, Entry>,
+    ) -> Result<Vec<(String, Outcome)>> {
+        let decisions = self.pool.install(|| {
             plans
                 .par_iter()
                 .filter(|(_, plan)| plan.kind != Kind::Image)
                 .map(|(path, plan)| {
-                    self.context
-                        .evaluate(path, plan, self.old.entries.get(path), &mut None)
-                        .map(|result| (path.clone(), result))
-                        .with_context(|| format!("build {path}"))
+                    let previous = old.get(path);
+                    let decision = context
+                        .decision(path, plan, previous)
+                        .with_context(|| format!("check {path}"))?;
+                    let bytes = match (&decision, &plan.input) {
+                        (Decision::Build(_), Input::Render(render)) => {
+                            let previous_size = previous
+                                .and_then(|entry| entry.output_stamp)
+                                .map_or(0, |stamp| stamp.size);
+                            (2 * MIB)
+                                .saturating_add(render.data.estimated_bytes().saturating_mul(8))
+                                .saturating_add(previous_size.saturating_mul(4))
+                        }
+                        (Decision::Build(_), _) => MIB,
+                        _ => 0,
+                    };
+                    Ok(((path, plan, decision), bytes))
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
-        outcomes.extend(image_outcomes);
-        Ok(outcomes)
+        self.resources.map(
+            self.pool,
+            decisions,
+            "render output",
+            |(path, plan, decision)| {
+                let outcome = match decision {
+                    Decision::Reused(entry) => Outcome::Reused(*entry),
+                    Decision::Build(reason) => context
+                        .build_dirty(path, plan, reason, &mut None)
+                        .with_context(|| format!("build {path}"))?,
+                };
+                Ok((path.clone(), outcome))
+            },
+        )
     }
 
     fn add_route_artifacts(
@@ -573,7 +696,7 @@ impl BuildEvaluation<'_> {
         outcomes: &mut Vec<(String, Outcome)>,
     ) -> Result<()> {
         if self.config.compression.enabled {
-            let compressed = self.pool.install(|| {
+            let candidates = self.pool.install(|| {
                 outcomes
                     .par_iter()
                     .map(|(path, outcome)| -> Result<Vec<_>> {
@@ -585,70 +708,65 @@ impl BuildEvaluation<'_> {
                         if !self.config.compression.eligible(path, size) {
                             return Ok(Vec::new());
                         }
-                        let mut source = None;
-                        let mut results = Vec::new();
+                        let mut jobs = Vec::new();
                         for encoding in self.config.compression.encodings() {
                             let name = format!("{path}.{encoding}");
                             ensure!(
                                 !path_conflicts(plans, &name),
                                 "compression output collision: {name}"
                             );
-                            let key = self.config.compression.key(&entry.output_hash, encoding);
-                            if self.context.mode == BuildMode::Incremental
-                                && let Some(previous) = self
-                                    .old
-                                    .entries
-                                    .get(&name)
-                                    .filter(|e| e.kind == Kind::Compressed && e.key == key)
-                                && let Some((stamp, _)) = verify_existing(
-                                    &self.context.dist.join(&name),
-                                    previous,
-                                    self.context.fast_index,
-                                )?
-                            {
-                                let mut reused = previous.clone();
-                                reused.output_stamp = stamp;
-                                results.push((name, key, Outcome::Reused(reused)));
-                                continue;
-                            }
-                            if source.is_none() {
-                                let raw = fs::read(&source_path)?;
-                                ensure!(
-                                    digest(&raw) == entry.output_hash,
-                                    "output changed during compression: {path}"
-                                );
-                                source = Some(raw);
-                            }
-                            let bytes = source.as_deref().expect("source bytes");
-                            let encoded = self.config.compression.encode(bytes, encoding)?;
                             let plan = Plan {
                                 kind: Kind::Compressed,
-                                key: key.clone(),
-                                input: Input::Asset(AssetData::memory(encoded)),
+                                key: self.config.compression.key(&entry.output_hash, encoding),
+                                input: Input::Asset(AssetData::memory(Vec::new())),
                             };
-                            let outcome = self.context.evaluate(
-                                &name,
-                                &plan,
-                                self.old.entries.get(&name),
-                                &mut None,
-                            )?;
-                            results.push((name, key, outcome));
+                            let decision =
+                                self.context
+                                    .decision(&name, &plan, self.old.entries.get(&name))?;
+                            let memory = if matches!(decision, Decision::Build(_)) {
+                                self.config.compression.estimated_memory(size, encoding)
+                            } else {
+                                0
+                            };
+                            jobs.push((
+                                (
+                                    name,
+                                    plan,
+                                    decision,
+                                    source_path.clone(),
+                                    entry.output_hash.as_str(),
+                                    encoding,
+                                ),
+                                memory,
+                            ));
                         }
-                        Ok(results)
+                        Ok(jobs)
                     })
                     .collect::<Result<Vec<_>>>()
             })?;
-            for (name, key, outcome) in compressed.into_iter().flatten() {
-                // The representation is already evaluated; the plan reserves its path.
-                insert_plan(
-                    plans,
-                    name.clone(),
-                    Plan {
-                        kind: Kind::Compressed,
-                        key,
-                        input: Input::Asset(AssetData::memory(Vec::new())),
-                    },
-                )?;
+            let compressed = self.resources.map(
+                self.pool,
+                candidates.into_iter().flatten(),
+                "compress output",
+                |(name, plan, decision, source, expected, encoding)| {
+                    let outcome = match decision {
+                        Decision::Reused(entry) => Outcome::Reused(*entry),
+                        Decision::Build(reason) => {
+                            let hash = write_compressed_atomic(
+                                &self.context.spool.join(&name),
+                                &source,
+                                expected,
+                                &self.config.compression,
+                                encoding,
+                            )?;
+                            self.context.compressed_outcome(&plan, reason, hash)
+                        }
+                    };
+                    Ok((name, plan, outcome))
+                },
+            )?;
+            for (name, plan, outcome) in compressed {
+                insert_plan(plans, name.clone(), plan)?;
                 outcomes.push((name, outcome));
             }
         }
@@ -664,4 +782,6 @@ struct EvaluatedBuild {
     warnings: Vec<String>,
     checked_pages: usize,
     indexed_outputs: usize,
+    details: BuildTimings,
+    template_loads: usize,
 }

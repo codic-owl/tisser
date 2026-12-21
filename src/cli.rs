@@ -46,6 +46,9 @@ pub struct BuildArgs {
     /// Test static and request-time template rendering using fixtures.
     #[arg(long)]
     pub test_render: bool,
+    /// Upper memory budget for the build, e.g. 2048MiB or 2GiB (bare numbers are MiB).
+    #[arg(long, value_parser = parse_memory_limit)]
+    pub memory_limit: Option<u64>,
 }
 #[derive(Clone, Debug, Args)]
 pub struct DevArgs {
@@ -189,7 +192,33 @@ async fn export_nginx(builder: &Builder) -> Result<()> {
     Ok(())
 }
 
+fn parse_memory_limit(value: &str) -> Result<u64, String> {
+    let value = value.trim().to_ascii_lowercase();
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, suffix) = value.split_at(digits);
+    let scale = match suffix {
+        "" | "m" | "mib" => 1024 * 1024,
+        "g" | "gib" => 1024 * 1024 * 1024,
+        "k" | "kib" => 1024,
+        "b" => 1,
+        _ => return Err("use a positive integer in bytes, KiB, MiB or GiB".into()),
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "invalid build memory limit".into())
+}
+
 async fn run_build(builder: &Builder, args: BuildArgs, publish: bool) -> Result<()> {
+    let limited;
+    let builder = if let Some(limit) = args.memory_limit {
+        limited = builder.clone().with_build_memory_limit(limit);
+        &limited
+    } else {
+        builder
+    };
     let report = builder
         .rebuild_with(BuildOptions {
             mode: if args.full {
@@ -228,6 +257,9 @@ impl Command {
                 if options.test_render {
                     args.push("--test-render".into());
                 }
+                if let Some(bytes) = options.memory_limit {
+                    args.extend(["--memory-limit".into(), format!("{bytes}B")]);
+                }
             }
             Self::Dev(options) => {
                 args.extend(["dev".into(), "--bind".into(), options.bind.to_string()])
@@ -254,4 +286,27 @@ impl Command {
 
 fn cargo_manifest(root: &Path) -> PathBuf {
     root.join("Cargo.toml")
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    #[test]
+    fn memory_limit_passes_through_backend_and_rejects_invalid_values() {
+        let args = BackendCli::try_parse_from(["tiss", "build", "--memory-limit", "2GiB"]).unwrap();
+        let forwarded = args.command.unwrap().backend_args();
+        let mut cli = vec!["backend".to_owned()];
+        cli.extend(forwarded);
+        let backend = BackendCli::try_parse_from(cli).unwrap();
+        assert!(matches!(
+            backend.command,
+            Some(Command::Build(BuildArgs {
+                memory_limit: Some(2_147_483_648),
+                ..
+            }))
+        ));
+        assert!(parse_memory_limit("0").is_err());
+        assert!(parse_memory_limit("999999999999999999999GiB").is_err());
+        assert_eq!(parse_memory_limit("256").unwrap(), 256 * 1024 * 1024);
+    }
 }

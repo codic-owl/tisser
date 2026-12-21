@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use lol_html::{RewriteStrSettings, element, rewrite_str};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::Path,
 };
@@ -19,7 +19,7 @@ use std::{
 const FACTS_VERSION: u32 = 1;
 const MAX_WARNINGS: usize = 100;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 enum LinkKind {
     Link,
     Asset,
@@ -183,6 +183,8 @@ pub(super) struct CheckContext<'a> {
 pub(super) fn validate(
     context: CheckContext<'_>,
     outcomes: &mut [(String, Outcome)],
+    pool: &rayon::ThreadPool,
+    resources: &super::BuildResources,
 ) -> Result<(usize, Vec<String>)> {
     let mut documents = BTreeMap::new();
     let mut files: BTreeSet<_> = context.plans.keys().cloned().collect();
@@ -194,7 +196,8 @@ pub(super) fn validate(
         .filter(|variant| variant.deferred)
         .map(|variant| variant.path.as_str())
         .collect();
-    for (file, outcome) in outcomes {
+    let mut parse_jobs = Vec::new();
+    for (file, outcome) in outcomes.iter_mut() {
         let (entry, dir) = match outcome {
             Outcome::Built(entry, _) => (entry, context.spool),
             Outcome::Reused(entry) => (entry, context.previous),
@@ -209,18 +212,42 @@ pub(super) fn validate(
             .as_ref()
             .is_none_or(|facts| facts.version != FACTS_VERSION)
         {
-            let bytes = fs::read(dir.join(&*file))
-                .with_context(|| format!("read HTML for check {file}"))?;
-            if let Ok(facts) = parse(&bytes) {
-                entry.link_facts = Some(facts);
-            }
+            let path = dir.join(&*file);
+            let bytes = fs::metadata(&path)
+                .with_context(|| format!("stat HTML for check {file}"))?
+                .len();
+            parse_jobs.push((
+                (entry, path),
+                bytes
+                    .saturating_mul(4)
+                    .saturating_add(super::resources::MIB),
+            ));
+        }
+    }
+    resources.map(pool, parse_jobs, "check HTML document", |(entry, path)| {
+        let bytes =
+            fs::read(&path).with_context(|| format!("read HTML for check {}", path.display()))?;
+        if let Ok(facts) = parse(&bytes) {
+            entry.link_facts = Some(std::sync::Arc::new(facts));
+        }
+        Ok(())
+    })?;
+    for (file, outcome) in outcomes {
+        let entry = match outcome {
+            Outcome::Built(entry, _) | Outcome::Reused(entry) => entry,
+        };
+        if !(matches!(entry.kind, Kind::Page | Kind::Fragment | Kind::NotFound)
+            || (entry.kind == Kind::Asset && file.ends_with(".html")))
+        {
+            continue;
         }
         if let Some(facts) = &entry.link_facts {
-            documents.insert(file.as_str(), facts);
+            documents.insert(file.as_str(), facts.as_ref());
         }
     }
     let mut warnings = BTreeSet::new();
     let mut omitted = 0;
+    let mut shared_links = HashMap::new();
     for (file, facts) in &documents {
         let plan = &context.plans[*file];
         let original = source_url(context.base, file, plan)?;
@@ -230,48 +257,71 @@ pub(super) fn validate(
             .and_then(|href| original.join(href).ok())
             .unwrap_or(original.clone());
         for link in &facts.links {
-            let Ok(url) = base.join(&link.target) else {
-                continue;
-            };
-            if !matches!(url.scheme(), "http" | "https") || url.origin() != context.base.origin() {
-                continue;
-            }
-            let path = url.path();
-            // Explicit API handlers belong to the application. A dynamic route
-            // can also resolve without a concrete static output.
-            if path == "/api" || path.starts_with("/api/") {
-                continue;
-            }
-            let warning = if let Some(output) = output_for(path, &files) {
-                if let Some(fragment) = url.fragment().filter(|f| !f.is_empty())
-                    && let Some(target) = documents.get(output.as_str())
-                    && let Ok(anchor) = percent_encoding::percent_decode_str(fragment).decode_utf8()
-                    && !target.anchors.contains(anchor.as_ref())
+            let resolve = || {
+                let Ok(url) = base.join(&link.target) else {
+                    return None;
+                };
+                if !matches!(url.scheme(), "http" | "https")
+                    || url.origin() != context.base.origin()
                 {
-                    Some("missing anchor")
-                } else {
-                    None
+                    return None;
                 }
-            } else if redirects::key(path).is_some_and(|key| context.redirects.contains_key(&key))
-                || deferred.contains(path.trim_start_matches('/'))
-                || context
-                    .runtime
-                    .iter()
-                    .any(|route| route.match_path(path).is_some())
-                || (link.kind == LinkKind::Fragment
-                    && !path
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(crate::routing::is_fragment_file))
-            {
-                // An HTMX URL may point at a custom dynamic handler.
-                None
+                let path = url.path();
+                // Explicit API handlers belong to the application. A dynamic route
+                // can also resolve without a concrete static output.
+                if path == "/api" || path.starts_with("/api/") {
+                    return None;
+                }
+                if let Some(output) = output_for(path, &files) {
+                    if let Some(fragment) = url.fragment().filter(|f| !f.is_empty())
+                        && let Some(target) = documents.get(output.as_str())
+                        && let Ok(anchor) =
+                            percent_encoding::percent_decode_str(fragment).decode_utf8()
+                        && !target.anchors.contains(anchor.as_ref())
+                    {
+                        Some("missing anchor")
+                    } else {
+                        None
+                    }
+                } else if redirects::key(path)
+                    .is_some_and(|key| context.redirects.contains_key(&key))
+                    || deferred.contains(path.trim_start_matches('/'))
+                    || context
+                        .runtime
+                        .iter()
+                        .any(|route| route.match_path(path).is_some())
+                    || (link.kind == LinkKind::Fragment
+                        && !path
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(crate::routing::is_fragment_file))
+                {
+                    // An HTMX URL may point at a custom dynamic handler.
+                    None
+                } else {
+                    Some(match link.kind {
+                        LinkKind::Link => "broken link",
+                        LinkKind::Asset => "missing asset",
+                        LinkKind::Fragment => "missing HTMX fragment",
+                    })
+                }
+            };
+            let shared = link.target.starts_with('/')
+                && !link.target.starts_with("//")
+                && base.origin() == context.base.origin();
+            let key = (link.target.as_str(), link.kind);
+            let warning = if shared {
+                if let Some(warning) = shared_links.get(&key) {
+                    *warning
+                } else {
+                    let warning = resolve();
+                    if shared_links.len() < 4096 {
+                        shared_links.insert(key, warning);
+                    }
+                    warning
+                }
             } else {
-                Some(match link.kind {
-                    LinkKind::Link => "broken link",
-                    LinkKind::Asset => "missing asset",
-                    LinkKind::Fragment => "missing HTMX fragment",
-                })
+                resolve()
             };
             if let Some(warning) = warning {
                 let message = format!("{warning} in {} -> {}", original.path(), link.target);

@@ -7,7 +7,7 @@ use super::{
 use super::{
     filesystem::{digest, verify_existing},
     manifest::{Dependencies, Entry, Input, Kind, Plan, Sources, dependency_hash},
-    renderer::render_page,
+    renderer::TemplateCache,
     reports::{BuildMode, RebuildReason},
 };
 use crate::{
@@ -26,6 +26,11 @@ use std::{
     },
 };
 
+pub(super) enum Decision {
+    Reused(Box<Entry>),
+    Build(RebuildReason),
+}
+
 pub(super) enum Outcome {
     Reused(Entry),
     Built(Entry, RebuildReason),
@@ -34,6 +39,7 @@ pub(super) enum Outcome {
 #[derive(Clone, Copy)]
 pub(super) struct Evaluation<'a> {
     pub(super) sources: &'a Arc<Sources>,
+    pub(super) templates: &'a TemplateCache,
     pub(super) public_env: &'a Arc<PublicEnv>,
     pub(super) images: &'a Arc<ImageCatalog>,
     pub(super) assets: &'a AssetCatalog,
@@ -107,13 +113,12 @@ impl Evaluation<'_> {
                     .is_some_and(sitemap::ContentRecord::current))
     }
 
-    pub(super) fn evaluate(
+    pub(super) fn decision(
         &self,
         path: &str,
         plan: &Plan,
         previous: Option<&Entry>,
-        decoded: &mut Option<image::DynamicImage>,
-    ) -> Result<Outcome> {
+    ) -> Result<Decision> {
         let reason = match previous {
             _ if self.mode == BuildMode::Full => RebuildReason::FullBuild,
             None => RebuildReason::NewOutput,
@@ -132,18 +137,40 @@ impl Evaluation<'_> {
                     if indexed {
                         self.indexed_outputs.fetch_add(1, Ordering::Relaxed);
                     }
-                    return Ok(Outcome::Reused(entry));
+                    return Ok(Decision::Reused(Box::new(entry)));
                 }
                 RebuildReason::MissingOrModifiedOutput
             }
         };
+        Ok(Decision::Build(reason))
+    }
+
+    pub(super) fn evaluate(
+        &self,
+        path: &str,
+        plan: &Plan,
+        previous: Option<&Entry>,
+        decoded: &mut Option<image::DynamicImage>,
+    ) -> Result<Outcome> {
+        match self.decision(path, plan, previous)? {
+            Decision::Reused(entry) => Ok(Outcome::Reused(*entry)),
+            Decision::Build(reason) => self.build_dirty(path, plan, reason, decoded),
+        }
+    }
+
+    pub(super) fn build_dirty(
+        &self,
+        path: &str,
+        plan: &Plan,
+        reason: RebuildReason,
+        decoded: &mut Option<image::DynamicImage>,
+    ) -> Result<Outcome> {
         let target = self.spool.join(path);
         let mut facts = RenderFacts::default();
         let output_hash = match &plan.input {
             Input::Render(render) if plan.kind == Kind::Json => {
-                let rendered = render_page(
+                let rendered = self.templates.render(
                     render,
-                    self.sources,
                     self.images,
                     self.public_env,
                     false,
@@ -163,9 +190,8 @@ impl Evaluation<'_> {
                 digest(bytes)
             }
             Input::Render(render) => {
-                let rendered = render_page(
+                let rendered = self.templates.render(
                     render,
-                    self.sources,
                     self.images,
                     self.public_env,
                     !self.private && plan.kind == Kind::Page,
@@ -216,6 +242,25 @@ impl Evaluation<'_> {
                 digest(&bytes)
             }
         };
+        Ok(self.built_outcome(plan, reason, output_hash, facts))
+    }
+
+    pub(super) fn compressed_outcome(
+        &self,
+        plan: &Plan,
+        reason: RebuildReason,
+        output_hash: String,
+    ) -> Outcome {
+        self.built_outcome(plan, reason, output_hash, RenderFacts::default())
+    }
+
+    fn built_outcome(
+        &self,
+        plan: &Plan,
+        reason: RebuildReason,
+        output_hash: String,
+        facts: RenderFacts,
+    ) -> Outcome {
         let RenderFacts {
             dependencies,
             image_dependencies,
@@ -261,6 +306,6 @@ impl Evaluation<'_> {
                 .flatten(),
             sitemap_content,
         };
-        Ok(Outcome::Built(entry, reason))
+        Outcome::Built(entry, reason)
     }
 }

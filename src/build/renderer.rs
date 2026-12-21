@@ -17,12 +17,17 @@ use crate::{
     sitemap,
 };
 use anyhow::{Result, ensure};
-use minijinja::{Environment, UndefinedBehavior, context, value::Value as TemplateValue};
+use minijinja::{
+    Environment, TemplateSource, UndefinedBehavior, context, value::Value as TemplateValue,
+};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 /// A snapshot of application templates for request-time HTML fragments.
@@ -132,6 +137,178 @@ pub(super) struct Rendered {
     pub(super) image_dependencies: Dependencies,
     pub(super) sitemap_content: Option<sitemap::ContentRecord>,
 }
+/// Environments are checked out exclusively for one render, then reused by the
+/// build. MiniJinja's cached-template checks still run on every lookup, including
+/// dynamic includes, to enforce the current route's access and dependencies.
+pub(super) struct TemplateCache {
+    sources: Arc<Sources>,
+    idle: Mutex<Vec<RenderEnvironment>>,
+    loads: Arc<AtomicUsize>,
+    bytes_per_environment: u64,
+}
+impl TemplateCache {
+    pub(super) fn new(sources: &Arc<Sources>, bytes_per_environment: u64) -> Self {
+        Self {
+            sources: Arc::clone(sources),
+            idle: Mutex::new(Vec::new()),
+            loads: Arc::new(AtomicUsize::new(0)),
+            bytes_per_environment,
+        }
+    }
+    pub(super) fn release_idle(&self) {
+        self.idle.lock().expect("template environment pool").clear();
+    }
+    pub(super) fn loads(&self) -> usize {
+        self.loads.load(Ordering::Relaxed)
+    }
+    pub(super) fn render(
+        &self,
+        plan: &RenderPlan,
+        images: &Arc<ImageCatalog>,
+        public_env: &Arc<PublicEnv>,
+        capture_content: bool,
+        access: directives::Access,
+    ) -> Result<Rendered> {
+        let cached = self.idle.lock().expect("template environment pool").pop();
+        let mut cached = match cached {
+            Some(cached) => cached,
+            None => RenderEnvironment::new(&self.sources, Arc::clone(&self.loads))?,
+        };
+        let result = render_in(
+            &mut cached,
+            plan,
+            &self.sources,
+            images,
+            public_env,
+            capture_content,
+            access,
+        );
+        // Discard failed environments so errors cannot leave partially loaded
+        // templates or render-specific state in the reusable pool.
+        if result.is_ok() {
+            // Large sites with unique templates must not accumulate every
+            // compiled template in every worker for the entire build.
+            if cached.estimated_bytes.load(Ordering::Relaxed) > self.bytes_per_environment {
+                cached.env.clear_templates();
+                cached.estimated_bytes.store(0, Ordering::Relaxed);
+            }
+            cached.env.remove_global("defer_fragment");
+            cached.env.remove_global("image");
+            cached.env.remove_global("public_env");
+            self.idle
+                .lock()
+                .expect("template environment pool")
+                .push(cached);
+        }
+        result
+    }
+}
+
+struct TemplateAccess {
+    allowed_guards: Vec<String>,
+    access: directives::Access,
+    used: Arc<Mutex<BTreeSet<String>>>,
+}
+
+fn template_source<'a>(
+    state: &Mutex<TemplateAccess>,
+    sources: &'a Sources,
+    name: &str,
+) -> Result<Option<&'a super::manifest::Source>, minijinja::Error> {
+    let state = state.lock().expect("template access lock");
+    state
+        .used
+        .lock()
+        .expect("template dependency lock")
+        .insert(name.to_owned());
+    let Some(source) = sources.get(name) else {
+        return Ok(None);
+    };
+    if source
+        .guards
+        .iter()
+        .any(|scope| !state.allowed_guards.contains(scope))
+    {
+        return Err(minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            format!("cannot inline app/{name} across a guarded route boundary"),
+        ));
+    }
+    if let Some(declaration) = &source.declaration
+        && !state.access.allows(declaration.mode)
+        && !(matches!(declaration.mode, directives::Mode::Incremental { .. })
+            && name.rsplit('/').next() == Some("layout.html"))
+    {
+        return Err(minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            format!(
+                "cannot inline app/{name} into this rendering mode; declared at app/{}:1",
+                declaration.source
+            ),
+        ));
+    }
+    Ok(Some(source))
+}
+
+struct RenderEnvironment {
+    env: Environment<'static>,
+    state: Arc<Mutex<TemplateAccess>>,
+    estimated_bytes: Arc<AtomicU64>,
+}
+impl RenderEnvironment {
+    fn new(sources: &Arc<Sources>, loads: Arc<AtomicUsize>) -> Result<Self> {
+        let state = Arc::new(Mutex::new(TemplateAccess {
+            allowed_guards: Vec::new(),
+            access: directives::Access::Static,
+            used: Arc::new(Mutex::new(BTreeSet::new())),
+        }));
+        let estimated_bytes = Arc::new(AtomicU64::new(0));
+        let loader_bytes = Arc::clone(&estimated_bytes);
+        let loader_state = Arc::clone(&state);
+        let loader_sources = Arc::clone(sources);
+        let mut env = Environment::new();
+        env.set_undefined_behavior(UndefinedBehavior::Strict);
+        env.set_syntax(
+            minijinja::syntax::SyntaxConfig::builder()
+                .keep_trailing_newline(true)
+                .build()?,
+        );
+        env.set_auto_reload(true);
+        env.set_loader(move |name| {
+            let Some(source) = template_source(&loader_state, &loader_sources, name)? else {
+                return Ok(None);
+            };
+            loads.fetch_add(1, Ordering::Relaxed);
+            loader_bytes.fetch_add(
+                (source.text.len() as u64)
+                    .saturating_mul(8)
+                    .saturating_add(4096),
+                Ordering::Relaxed,
+            );
+            let check_state = Arc::clone(&loader_state);
+            let check_sources = Arc::clone(&loader_sources);
+            let name = name.to_owned();
+            Ok(Some(
+                TemplateSource::new(source.text.clone()).with_uptodate_check(move || {
+                    // Returning false invokes the loader, which reports the same
+                    // access error as an uncached lookup. The source snapshot itself
+                    // is immutable for the life of the build.
+                    template_source(&check_state, &check_sources, &name)
+                        .is_ok_and(|source| source.is_some())
+                }),
+            ))
+        });
+        env.add_function("font_preload", assets::font_preload);
+        env.add_function("font", crate::fonts::helper);
+        env.add_function("image_preload", assets::image_preload);
+        Ok(Self {
+            env,
+            state,
+            estimated_bytes,
+        })
+    }
+}
+
 pub(super) fn render_page(
     plan: &RenderPlan,
     sources: &Arc<Sources>,
@@ -140,62 +317,42 @@ pub(super) fn render_page(
     capture_content: bool,
     access: directives::Access,
 ) -> Result<Rendered> {
+    let mut cached = RenderEnvironment::new(sources, Arc::new(AtomicUsize::new(0)))?;
+    render_in(
+        &mut cached,
+        plan,
+        sources,
+        images,
+        public_env,
+        capture_content,
+        access,
+    )
+}
+
+fn render_in(
+    cached: &mut RenderEnvironment,
+    plan: &RenderPlan,
+    sources: &Arc<Sources>,
+    images: &Arc<ImageCatalog>,
+    public_env: &Arc<PublicEnv>,
+    capture_content: bool,
+    access: directives::Access,
+) -> Result<Rendered> {
     let used = Arc::new(Mutex::new(BTreeSet::new()));
-    let loader_used = Arc::clone(&used);
-    let loader_sources = Arc::clone(sources);
-    let allowed_guards = sources
-        .get(&plan.source)
-        .map(|source| source.guards.clone())
-        .unwrap_or_default();
+    *cached.state.lock().expect("template access lock") = TemplateAccess {
+        allowed_guards: sources
+            .get(&plan.source)
+            .map(|source| source.guards.clone())
+            .unwrap_or_default(),
+        access,
+        used: Arc::clone(&used),
+    };
     let image_used = Arc::new(Mutex::new(BTreeSet::new()));
     let helper_used = Arc::clone(&image_used);
     let helper_images = Arc::clone(images);
     let (public, env_used) = public_env.template();
-    let mut env = Environment::new();
+    let env = &mut cached.env;
     env.add_global("public_env", public);
-    env.set_undefined_behavior(UndefinedBehavior::Strict);
-    env.set_syntax(
-        minijinja::syntax::SyntaxConfig::builder()
-            .keep_trailing_newline(true)
-            .build()?,
-    );
-    env.set_loader(move |name| {
-        loader_used
-            .lock()
-            .expect("template dependency lock")
-            .insert(name.to_owned());
-        if let Some(source) = loader_sources.get(name) {
-            if source
-                .guards
-                .iter()
-                .any(|scope| !allowed_guards.contains(scope))
-            {
-                return Err(minijinja::Error::new(
-                    minijinja::ErrorKind::InvalidOperation,
-                    format!("cannot inline app/{name} across a guarded route boundary"),
-                ));
-            }
-            if let Some(declaration) = &source.declaration
-                && !access.allows(declaration.mode)
-                && !(matches!(declaration.mode, directives::Mode::Incremental { .. })
-                    && name.rsplit('/').next() == Some("layout.html"))
-            {
-                return Err(minijinja::Error::new(
-                    minijinja::ErrorKind::InvalidOperation,
-                    format!(
-                        "cannot inline app/{name} into this rendering mode; declared at app/{}:1",
-                        declaration.source
-                    ),
-                ));
-            }
-            Ok(Some(source.text.clone()))
-        } else {
-            Ok(None)
-        }
-    });
-    env.add_function("font_preload", assets::font_preload);
-    env.add_function("font", crate::fonts::helper);
-    env.add_function("image_preload", assets::image_preload);
     env.add_function(
         "image",
         move |src: String, alt: String, kwargs: minijinja::value::Kwargs| {
@@ -206,6 +363,8 @@ pub(super) fn render_page(
             images::render_image(&src, &alt, kwargs, &helper_images)
         },
     );
+    // A reused environment may previously have rendered a page shell.
+    env.remove_global("defer_fragment");
     // Only page shells can declare independently fetched route fragments.
     if plan.source.rsplit('/').next() == Some("page.html") {
         let folder = plan
@@ -340,5 +499,136 @@ pub(super) fn json_template_value(value: &Value) -> TemplateValue {
                 .map(|(k, v)| (k.clone(), json_template_value(v)))
                 .collect::<BTreeMap<_, _>>(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::build::manifest::Source;
+
+    fn source(text: &str, guards: &[&str], declaration: Option<directives::Declaration>) -> Source {
+        Source {
+            text: text.into(),
+            hash: crate::build::digest(text.as_bytes()),
+            guards: guards.iter().map(|s| s.to_string()).collect(),
+            declaration,
+        }
+    }
+    fn plan(source: &str, choice: &str) -> RenderPlan {
+        RenderPlan {
+            source: source.into(),
+            layouts: vec![],
+            route: "/example/".into(),
+            params: serde_json::json!({}),
+            data: StaticRow::Memory(Arc::new(serde_json::json!({"choice":choice}))),
+            metadata: None,
+        }
+    }
+    #[test]
+    fn cached_templates_track_only_current_dependencies_and_enforce_guards() {
+        let sources = Arc::new(BTreeMap::from([
+            (
+                "page.html".into(),
+                source("{% include data.choice %}", &[], None),
+            ),
+            (
+                "guarded/page.html".into(),
+                source("{% include data.choice %}", &["guarded"], None),
+            ),
+            (
+                "missing-page.html".into(),
+                source("{% include data.choice ignore missing %}", &[], None),
+            ),
+            (
+                "env.html".into(),
+                source("{{ public_env[data.choice] }}", &[], None),
+            ),
+            ("a.html".into(), source("alpha", &[], None)),
+            ("b.html".into(), source("beta", &[], None)),
+            ("secret.html".into(), source("secret", &["guarded"], None)),
+            (
+                "server.html".into(),
+                source(
+                    "server",
+                    &[],
+                    Some(directives::Declaration {
+                        mode: directives::Mode::Server,
+                        source: "server.html".into(),
+                    }),
+                ),
+            ),
+        ]));
+        let cache = TemplateCache::new(&sources, 8 * super::super::resources::MIB);
+        let images = Arc::new(ImageCatalog::new());
+        let public = Arc::new(serde_json::from_value::<PublicEnv>(serde_json::json!({"declared":["PUBLIC_ONE","PUBLIC_TWO"], "values":{"PUBLIC_ONE":"one", "PUBLIC_TWO":"two"}})).unwrap());
+        let render = |name, choice, access| {
+            cache.render(&plan(name, choice), &images, &public, false, access)
+        };
+        let first = render("page.html", "a.html", directives::Access::Static).unwrap();
+        assert_eq!(first.html, "alpha");
+        assert_eq!(cache.loads(), 2);
+        let second = render("page.html", "b.html", directives::Access::Static).unwrap();
+        assert_eq!(second.html, "beta");
+        assert_eq!(cache.loads(), 3);
+        assert!(second.dependencies.contains_key("b.html"));
+        assert!(!second.dependencies.contains_key("a.html"));
+        assert_eq!(
+            render("page.html", "a.html", directives::Access::Static)
+                .unwrap()
+                .html,
+            "alpha"
+        );
+        assert_eq!(cache.loads(), 3);
+        let missing = render(
+            "missing-page.html",
+            "missing.html",
+            directives::Access::Static,
+        )
+        .unwrap();
+        assert!(missing.html.is_empty());
+        assert_eq!(missing.dependencies.get("missing.html"), Some(&None));
+        let one = render("env.html", "PUBLIC_ONE", directives::Access::Static).unwrap();
+        let two = render("env.html", "PUBLIC_TWO", directives::Access::Static).unwrap();
+        assert_eq!(one.html, "one");
+        assert_eq!(two.html, "two");
+        assert!(one.env_dependencies.contains_key("PUBLIC_ONE"));
+        assert!(!two.env_dependencies.contains_key("PUBLIC_ONE"));
+        assert!(two.env_dependencies.contains_key("PUBLIC_TWO"));
+        assert_eq!(
+            render(
+                "guarded/page.html",
+                "secret.html",
+                directives::Access::Static
+            )
+            .unwrap()
+            .html,
+            "secret"
+        );
+        assert!(render("page.html", "secret.html", directives::Access::Static).is_err());
+        assert_eq!(
+            render("page.html", "server.html", directives::Access::Server)
+                .unwrap()
+                .html,
+            "server"
+        );
+        assert!(render("page.html", "server.html", directives::Access::Static).is_err());
+        let bounded = TemplateCache::new(&sources, 1);
+        for _ in 0..2 {
+            assert_eq!(
+                bounded
+                    .render(
+                        &plan("page.html", "a.html"),
+                        &images,
+                        &public,
+                        false,
+                        directives::Access::Static
+                    )
+                    .unwrap()
+                    .html,
+                "alpha"
+            );
+        }
+        assert_eq!(bounded.loads(), 4);
     }
 }

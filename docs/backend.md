@@ -249,7 +249,7 @@ build use real build data.
 For a few records, return all public records from `with_static_params`.
 For large catalogs, register a revision-based `static_collection`:
 provide a lightweight index of stable IDs, URL parameters and revisions,
-then a batch loader for changed IDs.
+then a batch loader for changed IDs. The configured `.batch_size(n)` is an upper bound; the framework may request smaller batches as available memory changes.
 
 A common application revision is an `updated_at` column. Tisser compares
 the index to the last successful publication, reuses unchanged payloads,

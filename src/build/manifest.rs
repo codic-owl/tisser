@@ -42,7 +42,7 @@ pub(super) struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) route_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) link_facts: Option<checks::Facts>,
+    pub(super) link_facts: Option<Arc<checks::Facts>>,
     pub(super) dependencies: Dependencies,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) env_dependencies: EnvDeps,
@@ -213,6 +213,26 @@ impl StaticRow {
                 payload: row.payload_hash(),
                 params: row.params(),
             },
+        }
+    }
+
+    pub(super) fn estimated_bytes(&self) -> u64 {
+        fn value_bytes(value: &Value) -> u64 {
+            match value {
+                Value::String(value) => value.len() as u64 + 32,
+                Value::Array(values) => {
+                    values.iter().map(value_bytes).fold(32, u64::saturating_add)
+                }
+                Value::Object(values) => values
+                    .iter()
+                    .map(|(key, value)| (key.len() as u64).saturating_add(value_bytes(value)))
+                    .fold(64, u64::saturating_add),
+                _ => 32,
+            }
+        }
+        match self {
+            Self::Memory(data) => value_bytes(data),
+            Self::Stored(row) => row.estimated_bytes(),
         }
     }
 

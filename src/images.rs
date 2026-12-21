@@ -94,6 +94,10 @@ pub(crate) struct ImageVariant {
 }
 
 impl ImageVariant {
+    pub(crate) fn source_bytes(&self) -> u64 {
+        self.bytes.len()
+    }
+
     pub fn encode(&self, decoded: &mut Option<DynamicImage>) -> Result<Vec<u8>> {
         if decoded.is_none() {
             let bytes = self.bytes.bytes()?;

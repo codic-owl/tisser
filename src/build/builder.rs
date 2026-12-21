@@ -33,6 +33,7 @@ use walkdir::WalkDir;
 #[derive(Clone)]
 pub struct Builder {
     pub(super) root: PathBuf,
+    build_memory_limit: Option<u64>,
     pub(super) hooks: Arc<Hooks>,
     pub(super) published: Arc<RwLock<Arc<PublishedSite>>>,
     pub(super) runtime_images: Arc<runtime_images::RuntimeCache>,
@@ -85,11 +86,18 @@ impl Builder {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            build_memory_limit: None,
             hooks: Arc::new(Hooks::default()),
             published: Default::default(),
             runtime_images: Arc::new(runtime_images::RuntimeCache::default()),
             rebuild_gate: Default::default(),
         }
+    }
+
+    /// Bound the build's automatic memory budget in bytes.
+    pub fn with_build_memory_limit(mut self, bytes: u64) -> Self {
+        self.build_memory_limit = Some(bytes);
+        self
     }
 
     pub fn backend_env(&self) -> Result<env::BackendEnv> {
@@ -737,7 +745,9 @@ impl Builder {
             cache_dir: cache,
             mode,
             options,
+            resources: super::BuildResources::detect(self.build_memory_limit)?,
         };
+        lifecycle.resources.require_memory(1, "start build")?;
         if !options.test_render {
             for (index, hook) in self.hooks.before.iter().enumerate() {
                 hook(&lifecycle)
@@ -745,6 +755,7 @@ impl Builder {
             }
         }
         let mut report = pipeline::run(self, &lifecycle, runtime)?;
+        report.resources = lifecycle.resources.usage();
         report.elapsed = start.elapsed();
         if !options.publish {
             return Ok(report);

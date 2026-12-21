@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufWriter, ErrorKind, Write},
+    io::{BufReader, BufWriter, ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -201,6 +201,60 @@ pub(super) fn write_asset_atomic(
 ) -> Result<String> {
     atomic_write(path, public, |file| asset.write_to(file))
 }
+/// Stream one verified input into its compressed spool artifact. Both the input
+/// and encoded output are hashed as bytes pass through the respective streams.
+pub(super) fn write_compressed_atomic(
+    path: &Path,
+    source: &Path,
+    expected: &str,
+    config: &crate::compression::CompressionConfig,
+    encoding: &str,
+) -> Result<String> {
+    struct HashReader<R> {
+        inner: R,
+        hash: blake3::Hasher,
+    }
+    impl<R: Read> Read for HashReader<R> {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(bytes)?;
+            self.hash.update(&bytes[..n]);
+            Ok(n)
+        }
+    }
+    struct HashWriter<W> {
+        inner: W,
+        hash: blake3::Hasher,
+    }
+    impl<W: Write> Write for HashWriter<W> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(bytes)?;
+            self.hash.update(&bytes[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    atomic_write(path, true, |file| {
+        let mut reader = HashReader {
+            inner: BufReader::new(fs::File::open(source)?),
+            hash: blake3::Hasher::new(),
+        };
+        let mut writer = HashWriter {
+            inner: BufWriter::with_capacity(64 * 1024, file),
+            hash: blake3::Hasher::new(),
+        };
+        config.encode_to(&mut reader, &mut writer, encoding)?;
+        writer.flush()?;
+        ensure!(
+            reader.hash.finalize().to_hex().as_str() == expected,
+            "output changed during compression: {}",
+            source.display()
+        );
+        Ok(writer.hash.finalize().to_hex().to_string())
+    })
+}
+
 fn atomic_write<T>(
     path: &Path,
     public: bool,

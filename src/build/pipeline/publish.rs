@@ -18,6 +18,7 @@ use crate::{
     http_cache,
 };
 use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -111,6 +112,8 @@ impl EvaluatedBuild {
             warnings: _,
             checked_pages: _,
             indexed_outputs: _,
+            details: _,
+            template_loads: _,
         } = self;
         let PreparedBuild {
             previous_output,
@@ -225,19 +228,23 @@ impl EvaluatedBuild {
                 ..Default::default()
             };
             let verify_start = Instant::now();
-            for (path, entry) in &mut manifest.entries {
-                let staged_path = stage.output().join(path);
-                // The public output may have been edited during staging. Never
-                // promote a manifest that describes different file contents.
-                entry.output_stamp = match stage.verified_copy(path) {
-                    Some(stamp) => Some(stamp),
-                    None => {
-                        verify_existing(&staged_path, entry, false)?
-                            .with_context(|| format!("output changed while staging: {path}"))?
-                            .0
-                    }
-                };
-            }
+            manifest
+                .entries
+                .par_iter_mut()
+                .try_for_each(|(path, entry)| -> Result<()> {
+                    let staged_path = stage.output().join(path);
+                    // The public output may have been edited during staging. Never
+                    // promote a manifest that describes different file contents.
+                    entry.output_stamp = match stage.verified_copy(path) {
+                        Some(stamp) => Some(stamp),
+                        None => {
+                            verify_existing(&staged_path, entry, false)?
+                                .with_context(|| format!("output changed while staging: {path}"))?
+                                .0
+                        }
+                    };
+                    Ok(())
+                })?;
             if config.cache.incremental_index {
                 let (inventory, _) = file_index::Inventory::read(stage.output(), None, true)?;
                 manifest.inventories.insert("dist".into(), inventory);

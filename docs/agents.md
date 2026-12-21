@@ -69,6 +69,7 @@ recipe values. Never run init over an existing project.
 | `tiss guards --json` | Read-only source-declared guarded endpoint patterns, physical guard chains, and unused guard files. No compilation, build, or application execution. |
 | `tiss build` | Incremental build, warning checks, atomic publication. |
 | `tiss build --full` | Full rebuild, including fetching collection records again. |
+| `tiss build --memory-limit 2GiB` | Cap the automatic build memory budget. Bare numbers are MiB. |
 | `tiss build --nocheck` | Skip warning-only link/asset checks; real build errors still fail. |
 | `tiss serve --no-build` | Serve a successful existing publication. |
 | `tiss nginx-headers` | Export an Nginx header include for the completed static publication; run after build. |

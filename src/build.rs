@@ -22,10 +22,12 @@ mod filesystem;
 mod manifest;
 mod renderer;
 mod reports;
+mod resources;
 mod runtime;
 
 pub use builder::Builder;
 pub(crate) use filesystem::{application_lock, digest, relative_name, safe_relative};
 pub use renderer::Renderer;
 pub use reports::*;
+pub use resources::{BuildResources, ResourceUsage};
 pub(crate) use runtime::{PublishedSite, RuntimeResponse};

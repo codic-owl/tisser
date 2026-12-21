@@ -346,6 +346,36 @@ fn missing_corrupt_and_incompatible_payloads_refetch_without_rerendering_good_ht
 }
 
 #[test]
+fn indexed_collection_payloads_repair_corruption_and_reuse_valid_stamps() {
+    let root = tempdir().unwrap();
+    let p = root.path();
+    site(p, PAGE);
+    let config = p.join("next-rust.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("\n[cache]\nincremental_index=true\n");
+    fs::write(config, text).unwrap();
+    let db = Arc::new(Db::default());
+    *db.products.lock().unwrap() = vec![Product::new(1, "a"), Product::new(2, "b")];
+    db.builder(p, "1").build(BuildMode::Incremental).unwrap();
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(p.join(".next-rust/manifest.json")).unwrap()).unwrap();
+    let row = &manifest["collections"][PATTERN]["rows"]["1"];
+    let payload = p.join(format!(
+        ".next-rust/collection-data/{}.json",
+        row["payload"].as_str().unwrap()
+    ));
+    let unchanged = db.builder(p, "1").build(BuildMode::Incremental).unwrap();
+    assert_eq!(
+        (unchanged.collections.loaded, unchanged.pages.reused),
+        (0, 2)
+    );
+    fs::write(&payload, "broken").unwrap();
+    let repaired = db.builder(p, "1").build(BuildMode::Incremental).unwrap();
+    assert_eq!((repaired.collections.loaded, repaired.pages.reused), (1, 2));
+    assert!(fs::read_to_string(payload).unwrap().contains("Product 1"));
+}
+
+#[test]
 fn failed_publication_never_reuses_an_uncommitted_collection_revision() {
     let root = tempdir().unwrap();
     let p = root.path();

@@ -44,6 +44,7 @@ pub struct BuildContext {
     pub cache_dir: PathBuf,
     pub mode: BuildMode,
     pub options: BuildOptions,
+    pub resources: super::BuildResources,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -78,6 +79,10 @@ pub struct BuildTimings {
     pub prepare: Duration,
     pub render: Duration,
     pub publish: Duration,
+    pub images: Duration,
+    pub pages: Duration,
+    pub checks: Duration,
+    pub compression: Duration,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -119,6 +124,8 @@ pub struct BuildReport {
     pub runtime_images_removed: usize,
     pub elapsed: Duration,
     pub timings: BuildTimings,
+    pub resources: super::ResourceUsage,
+    pub template_loads: usize,
     pub publication: Option<PublicationTimings>,
     pub rebuild_reasons: BTreeMap<RebuildReason, usize>,
     pub collections: CollectionCounts,
@@ -249,6 +256,24 @@ impl std::fmt::Display for BuildReport {
                 self.collections.index_queries,
                 self.collections.load_batches,
                 self.collections.retries
+            )?;
+        }
+        if self.resources.workers > 0 {
+            writeln!(
+                f,
+                "Resources  {} workers, {} MiB memory limit, {} MiB observed peak RSS",
+                self.resources.workers,
+                self.resources.memory_limit_bytes / (1024 * 1024),
+                self.resources.peak_observed_rss_bytes / (1024 * 1024)
+            )?;
+            writeln!(
+                f,
+                "Render     images {:.2?}, pages {:.2?} ({} template loads), checks/artifacts {:.2?}, compression {:.2?}",
+                self.timings.images,
+                self.timings.pages,
+                self.template_loads,
+                self.timings.checks,
+                self.timings.compression
             )?;
         }
         if let Some(timing) = &self.publication {

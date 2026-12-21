@@ -341,20 +341,24 @@ impl Stage {
 /// Flush the complete generation before making it reachable through dist.
 fn sync_generation(directory: &Path) -> Result<()> {
     let mut files = Vec::new();
-    let mut directories = Vec::new();
+    let mut directories: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
     for item in WalkDir::new(directory).contents_first(true) {
         let item = item?;
         if item.file_type().is_file() {
             files.push(item.into_path());
         } else if item.file_type().is_dir() {
-            directories.push(item.into_path());
+            let depth = item.depth();
+            directories.entry(depth).or_default().push(item.into_path());
         }
     }
     files
         .par_iter()
         .try_for_each(|path| File::open(path)?.sync_all())?;
-    for path in directories {
-        sync_directory(&path)?;
+    // Sibling directories can be flushed concurrently. Complete every deeper
+    // level before its parents so the existing bottom-up durability ordering
+    // still holds across the entire staged generation.
+    for (_, level) in directories.into_iter().rev() {
+        level.par_iter().try_for_each(|path| sync_directory(path))?;
     }
     Ok(())
 }
