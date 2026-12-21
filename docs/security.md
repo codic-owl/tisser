@@ -136,21 +136,50 @@ headers and 4xx validation bodies remain your responsibility.
 Construct cookies without assembling headers manually:
 
 ```rust
-use tisser::security::{Cookie, cookies::SameSite};
-let cookie = Cookie::new("__Host-session", session_id)?;
-cookie.append(response.headers_mut())?;
+use tisser::security::{Cookie, Cookies};
+Cookie::new("__Host-session", session_id)?.append(response.headers_mut())?;
+
+let cookies = Cookies::from_headers(&request_headers)?;
+let session_id = cookies.get("__Host-session")?;
+let theme = cookies.get("theme")?;
 ```
 
 Cookies are Secure, HttpOnly, SameSite=Lax, host-only and Path=/ by default.
-Cookie values are percent-encoded when needed; use a cookie parser and
-percent-decode when reading them back.
+`Cookies::from_headers` reads every Cookie request header. Names are
+case-sensitive, missing cookies return `None`, and duplicate names produce an
+error on lookup. Malformed headers produce a parsing error. Use `get` to decode
+percent-encoded UTF-8 values issued by `Cookie::new`, or `get_raw` to retrieve
+an opaque token or a value using a different encoding convention. Treat all
+request cookie values as untrusted input.
 Lax allows ordinary cross-site top-level safe navigation without allowing
 cross-site POST form credentials in the usual case. Do not mutate on GET.
 Select SameSite::Strict for stricter flows, or deliberately select SameSite::None
 when a cross-site use case requires it (Secure remains mandatory). Use
 `js_readable()` only for non-secret cookies that browser JavaScript must read.
-`max_age(0)` expires the cookie. Secure cookies require HTTPS apart from browser
-localhost exceptions; there is no silent insecure downgrade.
+`max_age` specifies the lifetime in seconds. Secure cookies require HTTPS apart
+from browser localhost exceptions.
+
+Store typed preferences using JSON and scope them to a URL path of at most
+1,024 bytes. Browsers may ignore longer paths and choose their default path.
+The same path must be supplied when deleting a scoped cookie.
+
+```rust
+Cookie::json("dismissed", &true)?
+    .path("/library")?
+    .max_age(31_536_000)
+    .append(response.headers_mut())?;
+
+let dismissed = cookies.get_json::<bool>("dismissed")?.unwrap_or(false);
+
+Cookie::delete("dismissed")?
+    .path("/library")?
+    .append(response.headers_mut())?;
+```
+
+`Cookie::delete` sets `Max-Age=0`. Cookies with a `__Host-` prefix require
+`Path=/`, and `__Http-` and `__Host-Http-` prefixes require HttpOnly.
+JSON values use ordinary client-controlled cookies. Applications are responsible
+for authorization, session validation and any signing or encryption.
 
 Use `api::protect_forms` for exact, configured Origin checks and body bounds
 on browser mutations. For application-bound CSRF tokens, supply a high-entropy

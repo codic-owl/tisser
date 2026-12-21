@@ -8,7 +8,7 @@ pub mod cookies;
 mod csp;
 pub mod csrf;
 pub mod requests;
-pub use cookies::Cookie;
+pub use cookies::{Cookie, Cookies};
 pub(crate) use csp::{collect_hashes, validate_html};
 pub use csrf::Csrf;
 pub use requests::{ClientInfo, RateConfig, RateRule, RequestConfig, RequestOverride};

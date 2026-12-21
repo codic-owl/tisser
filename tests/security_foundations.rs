@@ -10,7 +10,7 @@ use std::{fs, net::SocketAddr, path::Path, time::Duration};
 use tisser::{
     build::{BuildMode, Builder},
     env::SecretString,
-    security::{ClientInfo, Cookie, Csrf, RequestId, cookies::SameSite},
+    security::{ClientInfo, Cookie, Cookies, Csrf, RequestId, cookies::SameSite},
     server,
 };
 use tower::ServiceExt;
@@ -54,6 +54,210 @@ async fn read(response: Response) -> String {
 fn req(path: &str) -> Request<Body> {
     request(Method::GET, path, "198.51.100.1:2000", Body::empty())
 }
+#[test]
+fn request_cookie_lookup_across_headers() {
+    let mut headers = HeaderMap::new();
+    assert!(
+        Cookies::from_headers(&headers)
+            .unwrap()
+            .get("absent")
+            .unwrap()
+            .is_none()
+    );
+    headers.append(
+        header::COOKIE,
+        "session=abc=123; Theme=dark; empty=; legacy=100%; quoted=\"a=b\""
+            .parse()
+            .unwrap(),
+    );
+    headers.append(
+        header::COOKIE,
+        "theme=light; session=duplicate; other+name=a+b"
+            .parse()
+            .unwrap(),
+    );
+    let cookies = Cookies::from_headers(&headers).unwrap();
+    assert!(cookies.get("session").is_err());
+    assert!(cookies.get_raw("session").is_err());
+    assert_eq!(cookies.get_raw("Theme").unwrap(), Some("dark"));
+    assert_eq!(cookies.get_raw("theme").unwrap(), Some("light"));
+    assert_eq!(cookies.get_raw("empty").unwrap(), Some(""));
+    assert_eq!(cookies.get_raw("legacy").unwrap(), Some("100%"));
+    assert!(cookies.get("legacy").is_err());
+    assert_eq!(cookies.get_raw("quoted").unwrap(), Some("\"a=b\""));
+    assert_eq!(cookies.get("other+name").unwrap().as_deref(), Some("a+b"));
+    assert!(cookies.get_raw("missing").unwrap().is_none());
+    headers.remove(header::COOKIE);
+    headers.insert(
+        header::COOKIE,
+        "session=abc=123; session=abc=123".parse().unwrap(),
+    );
+    assert!(
+        Cookies::from_headers(&headers)
+            .unwrap()
+            .get_raw("session")
+            .is_err()
+    );
+    headers.insert(header::COOKIE, "session=abc=123".parse().unwrap());
+    assert_eq!(
+        Cookies::from_headers(&headers)
+            .unwrap()
+            .get_raw("session")
+            .unwrap(),
+        Some("abc=123")
+    );
+}
+
+#[test]
+fn cookie_round_trip_and_scoped_deletion() {
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Preferences {
+        theme: String,
+        dismissed: bool,
+    }
+    let preferences = Preferences {
+        theme: "café; +%\"".into(),
+        dismissed: true,
+    };
+    assert_eq!(
+        Cookie::json("theme", "dark").unwrap().header().unwrap(),
+        "theme=%22dark%22; Path=/; Secure; SameSite=Lax; HttpOnly"
+    );
+    let mut response = HeaderMap::new();
+    Cookie::json("preferences", &preferences)
+        .unwrap()
+        .path("/library")
+        .unwrap()
+        .max_age(31_536_000)
+        .append(&mut response)
+        .unwrap();
+    let value = "café% ,\\; \"";
+    Cookie::new("value", value)
+        .unwrap()
+        .append(&mut response)
+        .unwrap();
+    let mut request = HeaderMap::new();
+    for header in response.get_all(header::SET_COOKIE) {
+        let first_pair = header.to_str().unwrap().split(';').next().unwrap();
+        request.append(header::COOKIE, first_pair.parse().unwrap());
+    }
+    assert_eq!(response.get_all(header::SET_COOKIE).iter().count(), 2);
+    let cookies = Cookies::from_headers(&request).unwrap();
+    assert_eq!(
+        cookies.get_json::<Preferences>("preferences").unwrap(),
+        Some(preferences)
+    );
+    assert_eq!(cookies.get("value").unwrap().as_deref(), Some(value));
+    assert!(cookies.get_json::<bool>("preferences").is_err());
+    assert_eq!(cookies.get_json::<bool>("missing").unwrap(), None);
+    let header = response
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .next()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(header.ends_with("; Path=/library; Secure; SameSite=Lax; HttpOnly; Max-Age=31536000"));
+    let expired = Cookie::delete("preferences")
+        .unwrap()
+        .path("/library")
+        .unwrap()
+        .header()
+        .unwrap();
+    assert_eq!(
+        expired,
+        "preferences=; Path=/library; Secure; SameSite=Lax; HttpOnly; Max-Age=0"
+    );
+    assert_eq!(
+        Cookie::delete("__Host-session").unwrap().header().unwrap(),
+        "__Host-session=; Path=/; Secure; SameSite=Lax; HttpOnly; Max-Age=0"
+    );
+}
+
+#[test]
+fn cookie_rejects_invalid_input_and_prefix_overrides() {
+    let mut headers = HeaderMap::new();
+    for invalid in [
+        "missing-equals",
+        "=empty-name",
+        "bad name=x",
+        "a=bad value",
+        "a=\"unclosed",
+        "a=bad,comma",
+        "a=bad\\slash",
+        "a=\"bad;value\"",
+    ] {
+        headers.insert(header::COOKIE, invalid.parse().unwrap());
+        assert!(Cookies::from_headers(&headers).is_err(), "{invalid}");
+    }
+    headers.insert(
+        header::COOKIE,
+        axum::http::HeaderValue::from_bytes(b"a=\xff").unwrap(),
+    );
+    assert!(Cookies::from_headers(&headers).is_err());
+    for invalid in ["%", "%2", "%XZ", "%FF", "%00", "%0D%0A", "%C2%85"] {
+        headers.insert(header::COOKIE, format!("a={invalid}").parse().unwrap());
+        let cookies = Cookies::from_headers(&headers).unwrap();
+        assert!(cookies.get("a").is_err(), "{invalid}");
+        assert_eq!(cookies.get_raw("a").unwrap(), Some(invalid));
+    }
+    for invalid in [
+        "",
+        "relative",
+        "/x; Domain=example.com",
+        "/x\r\n",
+        "/x y",
+        "/café",
+    ] {
+        assert!(
+            Cookie::new("a", "x").unwrap().path(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+    let longest_path = format!("/{}", "x".repeat(1023));
+    assert!(
+        Cookie::new("a", "x")
+            .unwrap()
+            .path(&longest_path)
+            .unwrap()
+            .header()
+            .is_ok()
+    );
+    assert!(
+        Cookie::new("a", "x")
+            .unwrap()
+            .path(format!("{longest_path}x"))
+            .is_err()
+    );
+    assert!(
+        Cookie::new("a", "x".repeat(3072))
+            .unwrap()
+            .path(longest_path)
+            .unwrap()
+            .header()
+            .is_err()
+    );
+    for name in ["__Host-session", "__hOsT-session", "__Host-Http-session"] {
+        assert!(
+            Cookie::new(name, "x")
+                .unwrap()
+                .path("/library")
+                .unwrap()
+                .header()
+                .is_err()
+        );
+    }
+    for name in ["__Http-session", "__hTtP-session", "__hOsT-hTtP-session"] {
+        assert!(
+            Cookie::new(name, "x")
+                .unwrap()
+                .js_readable()
+                .header()
+                .is_err()
+        );
+    }
+}
+
 #[test]
 fn typed_secrets_cookies_and_session_bound_csrf() {
     let secret = SecretString::new("a sample test secret, at least 32 bytes");
