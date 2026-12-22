@@ -257,6 +257,7 @@ impl EvaluatedBuild {
                 old,
                 &manifest,
                 &mut timings,
+                &lifecycle.resources,
             )?;
             report.publication = Some(timings);
             (output, lease)

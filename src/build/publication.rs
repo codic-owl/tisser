@@ -1,11 +1,12 @@
 //! The public dist link is the commit point for a complete generation.
 //! Its sibling manifest belongs to the same generation and is never served.
 use super::{
-    MANIFEST_NAME,
+    BuildResources, MANIFEST_NAME,
     filesystem::{
         ensure_directory, reject_symlink, relative_name, write_atomic, write_json_atomic,
     },
     manifest::{Entry, Manifest},
+    resources::SYNC_WORKER_STACK,
 };
 use crate::file_index::Stamp;
 use anyhow::{Context, Result, ensure};
@@ -266,6 +267,7 @@ impl Stage {
         old: Manifest,
         next: &Manifest,
         timings: &mut super::reports::PublicationTimings,
+        resources: &BuildResources,
     ) -> Result<PathBuf> {
         let started = Instant::now();
         let old_empty = old.entries.is_empty();
@@ -299,11 +301,29 @@ impl Stage {
         )?;
         timings.manifest = started.elapsed();
         let started = Instant::now();
-        sync_generation(self.directory.path())?;
+        let workers = resources.publication_sync_workers();
+        // Fsync waits for storage, so a dedicated bounded pool can overlap
+        // I/O independently of the render CPU pool. If the system cannot
+        // allocate those threads, finish serially on the current worker.
+        let sync_pool = (workers > 1)
+            .then(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .stack_size(SYNC_WORKER_STACK)
+                    .thread_name(|index| format!("tisser-sync-{index}"))
+                    .build()
+                    .ok()
+            })
+            .flatten();
+        timings.sync_workers = sync_pool
+            .as_ref()
+            .map_or(1, |pool| pool.current_num_threads());
+        sync_generation(self.directory.path(), sync_pool.as_ref())?;
         if let Some(previous) = &legacy {
-            sync_generation(previous.path())?;
+            sync_generation(previous.path(), sync_pool.as_ref())?;
         }
         sync_directory(&generations(root))?;
+        drop(sync_pool);
         timings.sync = started.elapsed();
         if let Some(previous) = &legacy {
             let link = previous.path().join("dist");
@@ -338,29 +358,70 @@ impl Stage {
     }
 }
 
-/// Flush the complete generation before making it reachable through dist.
-fn sync_generation(directory: &Path) -> Result<()> {
-    let mut files = Vec::new();
-    let mut directories: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
-    for item in WalkDir::new(directory).contents_first(true) {
-        let item = item?;
-        if item.file_type().is_file() {
-            files.push(item.into_path());
-        } else if item.file_type().is_dir() {
-            let depth = item.depth();
-            directories.entry(depth).or_default().push(item.into_path());
-        }
-    }
-    files
-        .par_iter()
-        .try_for_each(|path| File::open(path)?.sync_all())?;
-    // Sibling directories can be flushed concurrently. Complete every deeper
-    // level before its parents so the existing bottom-up durability ordering
-    // still holds across the entire staged generation.
-    for (_, level) in directories.into_iter().rev() {
-        level.par_iter().try_for_each(|path| sync_directory(path))?;
+/// Flush only this generation before making it reachable through dist.
+fn sync_generation(directory: &Path, pool: Option<&rayon::ThreadPool>) -> Result<()> {
+    sync_generation_with(directory, pool, sync_file, sync_directory)
+}
+
+fn sync_file(path: &Path) -> Result<()> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+fn sync_generation_with(
+    directory: &Path,
+    pool: Option<&rayon::ThreadPool>,
+    file_sync: impl Fn(&Path) -> Result<()> + Sync,
+    directory_sync: impl Fn(&Path) -> Result<()> + Sync,
+) -> Result<()> {
+    let mut deepest = 0;
+    // Stream paths directly to the workers. par_bridge does not pre-buffer
+    // the iterator, so each worker owns at most one outstanding file sync.
+    let files = WalkDir::new(directory)
+        .into_iter()
+        .filter_map(|item| match item {
+            Ok(item) if item.file_type().is_file() => Some(Ok(item.into_path())),
+            Ok(item) if item.file_type().is_dir() => {
+                deepest = deepest.max(item.depth());
+                None
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error.into())),
+        });
+    sync_paths(files, pool, &file_sync)?;
+    // No directory flush starts before all file flushes complete. Independent
+    // siblings can run concurrently, but every child depth must finish before
+    // its parents. Rewalk by depth so even directory paths are streamed rather
+    // than retained in a generation-sized queue.
+    for depth in (0..=deepest).rev() {
+        let directories = WalkDir::new(directory)
+            .min_depth(depth)
+            .max_depth(depth)
+            .into_iter()
+            .filter_map(|item| match item {
+                Ok(item) if item.file_type().is_dir() => Some(Ok(item.into_path())),
+                Ok(_) => None,
+                Err(error) => Some(Err(error.into())),
+            });
+        sync_paths(directories, pool, &directory_sync)?;
     }
     Ok(())
+}
+
+fn sync_paths(
+    mut paths: impl Iterator<Item = Result<PathBuf>> + Send,
+    pool: Option<&rayon::ThreadPool>,
+    synchronize: impl Fn(&Path) -> Result<()> + Sync,
+) -> Result<()> {
+    let operation = |path: Result<PathBuf>| {
+        let path = path?;
+        synchronize(&path).with_context(|| format!("sync {}", path.display()))
+    };
+    if let Some(pool) = pool {
+        pool.install(|| paths.par_bridge().try_for_each(operation))
+    } else {
+        paths.try_for_each(operation)
+    }
 }
 
 #[cfg(unix)]
@@ -487,4 +548,71 @@ pub(super) fn maintain(root: &Path, active: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn all_files_finish_before_bottom_up_directory_sync_and_errors_stop_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::create_dir(root.join("c")).unwrap();
+        for path in ["a/b/one", "a/two", "c/three", "four"] {
+            fs::write(root.join(path), "content").unwrap();
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for selected in [None, Some(&pool)] {
+            let events = Mutex::new(Vec::new());
+            let record = |path: &Path, is_directory: bool| {
+                events.lock().unwrap().push((is_directory, path.to_owned()));
+                Ok(())
+            };
+            sync_generation_with(
+                root,
+                selected,
+                |path| record(path, false),
+                |path| record(path, true),
+            )
+            .unwrap();
+            let events = events.into_inner().unwrap();
+            assert_eq!(events.iter().filter(|(dir, _)| !dir).count(), 4);
+            assert_eq!(events.iter().filter(|(dir, _)| *dir).count(), 4);
+            assert!(events[..4].iter().all(|(dir, _)| !dir));
+            let depth: Vec<_> = events[4..]
+                .iter()
+                .map(|(_, path)| path.strip_prefix(root).unwrap().components().count())
+                .collect();
+            assert!(depth.windows(2).all(|pair| pair[0] >= pair[1]));
+            assert_eq!(events.last().unwrap(), &(true, root.to_owned()));
+            let failure = sync_generation_with(
+                root,
+                selected,
+                |_| anyhow::bail!("injected file sync failure"),
+                |_| panic!("directory synced after failed file flush"),
+            );
+            assert!(format!("{:#}", failure.unwrap_err()).contains("injected file sync failure"));
+            let failure = sync_generation_with(
+                root,
+                selected,
+                |_| Ok(()),
+                |path| {
+                    if path == root.join("a/b") {
+                        anyhow::bail!("injected directory sync failure");
+                    }
+                    panic!("shallower directory synced after failed child flush")
+                },
+            );
+            assert!(
+                format!("{:#}", failure.unwrap_err()).contains("injected directory sync failure")
+            );
+        }
+        sync_generation(root, Some(&pool)).unwrap();
+    }
 }

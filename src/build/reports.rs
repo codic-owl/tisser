@@ -91,6 +91,7 @@ pub struct PublicationTimings {
     pub verify: Duration,
     pub manifest: Duration,
     pub sync: Duration,
+    pub sync_workers: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -279,8 +280,8 @@ impl std::fmt::Display for BuildReport {
         if let Some(timing) = &self.publication {
             writeln!(
                 f,
-                "Publication staging {:.2?}, verification {:.2?}, manifest {:.2?}, sync {:.2?}",
-                timing.stage, timing.verify, timing.manifest, timing.sync
+                "Publication staging {:.2?}, verification {:.2?}, manifest {:.2?}, sync {:.2?} ({} I/O workers)",
+                timing.stage, timing.verify, timing.manifest, timing.sync, timing.sync_workers
             )?;
         }
         write!(

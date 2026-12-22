@@ -11,6 +11,12 @@ use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, System};
 
 pub(super) const MIB: u64 = 1024 * 1024;
 const UNKNOWN_MEMORY: u64 = 512 * MIB;
+// A sync worker has a 2 MiB stack and conservative additional allowance for
+// its filesystem operation and Rayon bookkeeping. A small I/O pool can keep
+// storage busy while the CPU workers wait at publication's durability barrier.
+pub(super) const SYNC_WORKER_STACK: usize = 2 * MIB as usize;
+const SYNC_WORKER_MEMORY: u64 = 4 * MIB;
+const MAX_SYNC_WORKERS: usize = 8;
 
 /// Resource budget shared by framework phases and application build hooks.
 /// The memory limit is an upper bound for scheduling estimates. The operating
@@ -87,6 +93,19 @@ impl BuildResources {
         self.sample().batch_capacity(bytes, operation)
     }
 
+    /// Admit dedicated blocking I/O workers using the same current headroom
+    /// as render and compression batches. One means use the calling worker,
+    /// with no extra thread allocation.
+    pub(super) fn publication_sync_workers(&self) -> usize {
+        let mut sampler = self.sampler.lock().expect("resource sampler lock");
+        let memory = sampler.sample(self.requested_limit);
+        let workers = memory.sync_workers(self.workers);
+        if workers > 1 {
+            sampler.peak_batch = sampler.peak_batch.max(workers as u64 * SYNC_WORKER_MEMORY);
+        }
+        workers
+    }
+
     fn sample(&self) -> Memory {
         self.sampler
             .lock()
@@ -153,6 +172,12 @@ struct Memory {
     headroom: u64,
 }
 impl Memory {
+    fn sync_workers(&self, cpu_workers: usize) -> usize {
+        let desired = cpu_workers.saturating_mul(4).min(MAX_SYNC_WORKERS);
+        let affordable = usize::try_from(self.headroom / SYNC_WORKER_MEMORY).unwrap_or(usize::MAX);
+        desired.min(affordable).max(1)
+    }
+
     fn batch_capacity(&self, bytes: u64, operation: &str) -> Result<usize> {
         self.require(bytes, operation)?;
         Ok(usize::try_from(self.headroom / bytes.max(1))
@@ -422,6 +447,24 @@ mod tests {
         assert_eq!(memory.batch_capacity(260 * MIB, "large job").unwrap(), 1);
         assert_eq!(memory.batch_capacity(64 * MIB, "small jobs").unwrap(), 6);
         assert!(memory.batch_capacity(401 * MIB, "oversized job").is_err());
+    }
+
+    #[test]
+    fn publication_io_workers_respect_memory_headroom() {
+        let workers = |headroom, cpu_workers| {
+            Memory {
+                limit: 256 * MIB,
+                headroom,
+            }
+            .sync_workers(cpu_workers)
+        };
+        assert_eq!(workers(0, 2), 1);
+        assert_eq!(workers(4 * MIB, 2), 1);
+        assert_eq!(workers(8 * MIB, 2), 2);
+        assert_eq!(workers(15 * MIB, 2), 3);
+        assert_eq!(workers(32 * MIB, 2), 8);
+        assert_eq!(workers(256 * MIB, 64), 8);
+        assert_eq!(workers(256 * MIB, 1), 4);
     }
 
     #[test]
