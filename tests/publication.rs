@@ -246,3 +246,64 @@ async fn paused_native_request_keeps_its_body_and_etag_after_two_publications() 
         "first edition"
     );
 }
+
+#[test]
+fn optional_generation_snapshots_preserve_dist_rollback_and_leases() {
+    let root = tempdir().unwrap();
+    let p = root.path();
+    write(
+        p,
+        "tisser.toml",
+        "[cache]\ngeneration_snapshots=true\nincremental_index=true",
+    );
+    write(p, "app/page.html", "one");
+    write(p, "app/old/page.html", "old");
+    write(p, "public/shared.txt", "shared");
+    write(p, "dist/unmanaged.txt", "unmanaged");
+    let builder = Builder::new(p);
+    builder.build(BuildMode::Incremental).unwrap();
+    let first = p.join("dist").canonicalize().unwrap();
+    let lease = fs::File::open(first.parent().unwrap().join("lease")).unwrap();
+    lease.lock_shared().unwrap();
+    write(p, "app/page.html", "two");
+    fs::remove_file(p.join("app/old/page.html")).unwrap();
+    write(p, "app/new/page.html", "new");
+    let report = builder.build(BuildMode::Incremental).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::metadata(&first).unwrap().ino() == 256
+            && rustix::fs::statfs(&first).is_ok_and(|s| s.f_type as u64 == 0x9123683e)
+        {
+            assert!(report.publication.as_ref().unwrap().snapshot);
+        }
+    }
+    assert_eq!(fs::read_to_string(first.join("index.html")).unwrap(), "one");
+    assert!(first.join("old/index.html").exists());
+    assert!(!p.join("dist/old/index.html").exists());
+    assert!(p.join("dist/new/index.html").is_file());
+    write(p, "dist/shared.txt", "edited");
+    assert_eq!(
+        fs::read_to_string(first.join("shared.txt")).unwrap(),
+        "shared"
+    );
+    write(p, "app/page.html", "three");
+    builder.build(BuildMode::Incremental).unwrap();
+    assert!(first.is_dir(), "leased generation was reclaimed");
+    drop(lease);
+    write(p, "app/page.html", "four");
+    builder.build(BuildMode::Incremental).unwrap();
+    assert!(!first.exists());
+    assert_eq!(
+        fs::read_to_string(p.join("dist/shared.txt")).unwrap(),
+        "shared"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("dist/unmanaged.txt")).unwrap(),
+        "unmanaged"
+    );
+    assert_eq!(
+        fs::read_to_string(previous(p).join("dist/index.html")).unwrap(),
+        "three"
+    );
+}

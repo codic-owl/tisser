@@ -184,6 +184,110 @@ pub(super) struct Stage {
     directory: TempDir,
     output: PathBuf,
     verified_copies: BTreeMap<String, Stamp>,
+    snapshot_changes: Option<SnapshotChanges>,
+}
+
+struct SnapshotChanges {
+    files: BTreeSet<PathBuf>,
+    directories: BTreeSet<PathBuf>,
+}
+
+impl SnapshotChanges {
+    fn new(output: &Path, replaced: &BTreeSet<&str>) -> Self {
+        let files: BTreeSet<_> = replaced.iter().map(|name| output.join(name)).collect();
+        let mut directories = BTreeSet::from([output.to_owned()]);
+        for file in &files {
+            directories.extend(
+                file.ancestors()
+                    .skip(1)
+                    .take_while(|path| *path != output)
+                    .map(Path::to_owned),
+            );
+        }
+        Self { files, directories }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn btrfs_subvolume(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && meta.ino() == 256)
+        && rustix::fs::statfs(path).is_ok_and(|stat| stat.f_type as u64 == 0x9123683e)
+}
+
+// A Btrfs snapshot does not recursively snapshot nested subvolumes or mount
+// points. Use the portable file copy for these inventories.
+#[cfg(target_os = "linux")]
+fn snapshot_inventory(path: &Path) -> Result<bool> {
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+    use std::os::unix::fs::MetadataExt;
+    let mount = |path: &Path| {
+        statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID)
+            .ok()
+            .filter(|stat| stat.stx_mask & StatxFlags::MNT_ID.bits() != 0)
+            .map(|stat| stat.stx_mnt_id)
+    };
+    let Some(mount_id) = mount(path) else {
+        return Ok(false);
+    };
+    let device = fs::metadata(path)?.dev();
+    for item in WalkDir::new(path).min_depth(1) {
+        let item = item?;
+        let meta = fs::symlink_metadata(item.path())?;
+        ensure!(meta.is_file() || meta.is_dir(), "invalid output file type");
+        if meta.dev() != device
+            || mount(item.path()) != Some(mount_id)
+            || (meta.is_dir() && matches!(meta.ino(), 2 | 256))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_snapshot(previous: &Path, output: &Path) -> Result<bool> {
+    use std::process::Command;
+    let parent = output.parent().context("generation parent")?;
+    if !rustix::fs::statfs(parent).is_ok_and(|stat| stat.f_type as u64 == 0x9123683e) {
+        return Ok(false);
+    }
+    let snapshot = generation_dir(previous).is_some()
+        && btrfs_subvolume(previous)
+        && snapshot_inventory(previous)?;
+    let mut command = Command::new("btrfs");
+    command.arg("subvolume");
+    if snapshot {
+        command.arg("snapshot").arg(previous).arg(output);
+    } else {
+        command.arg("create").arg(output);
+    }
+    match command.output() {
+        Ok(result) if result.status.success() => {
+            ensure!(
+                btrfs_subvolume(output),
+                "expected Btrfs generation subvolume"
+            );
+            if snapshot && !snapshot_inventory(output)? {
+                fs::remove_dir_all(output)?;
+                return Ok(false);
+            }
+            Ok(snapshot)
+        }
+        result => {
+            tracing::debug!(?result, "native generation snapshot unavailable");
+            // A failed command may have created a partial destination.
+            if output.exists() {
+                fs::remove_dir_all(output)?;
+            }
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prepare_snapshot(_previous: &Path, _output: &Path) -> Result<bool> {
+    Ok(false)
 }
 
 impl Stage {
@@ -192,10 +296,43 @@ impl Stage {
         previous: &Path,
         replaced: &BTreeSet<&str>,
         verified: Option<&BTreeMap<String, Entry>>,
+        snapshots: bool,
     ) -> Result<Self> {
         let directory = new_generation(root)?;
         let output = directory.path().join("dist");
-        fs::create_dir(&output)?;
+        let snapshot = snapshots && prepare_snapshot(previous, &output)?;
+        #[cfg(target_os = "linux")]
+        if snapshot {
+            let mut verified_copies = BTreeMap::new();
+            for item in WalkDir::new(&output).min_depth(1) {
+                let item = item?;
+                if !item.file_type().is_file() {
+                    continue;
+                }
+                let name = relative_name(&output, item.path())?;
+                if replaced.contains(name.as_str()) {
+                    fs::remove_file(item.path())?;
+                } else if let Some(expected) = verified
+                    .and_then(|entries| entries.get(&name))
+                    .and_then(|entry| entry.output_stamp)
+                    && let Some(stamp) = Stamp::read(item.path())
+                    && expected.matches_snapshot(stamp)
+                {
+                    verified_copies.insert(name, stamp);
+                }
+            }
+            return Ok(Self {
+                directory,
+                snapshot_changes: Some(SnapshotChanges::new(&output, replaced)),
+                output,
+                verified_copies,
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = snapshot;
+        if !output.exists() {
+            fs::create_dir(&output)?;
+        }
         let mut reused = Vec::new();
         // Finish creating the directory tree before copying independent files.
         for item in WalkDir::new(previous).min_depth(1) {
@@ -234,7 +371,12 @@ impl Stage {
             directory,
             output,
             verified_copies,
+            snapshot_changes: None,
         })
+    }
+
+    pub(super) fn used_snapshot(&self) -> bool {
+        self.snapshot_changes.is_some()
     }
 
     pub(super) fn output(&self) -> &Path {
@@ -318,7 +460,15 @@ impl Stage {
         timings.sync_workers = sync_pool
             .as_ref()
             .map_or(1, |pool| pool.current_num_threads());
-        sync_generation(self.directory.path(), sync_pool.as_ref())?;
+        sync_generation_filtered(
+            self.directory.path(),
+            sync_pool.as_ref(),
+            self.snapshot_changes
+                .as_ref()
+                .map(|changes| (self.output.as_path(), changes)),
+            sync_file,
+            sync_directory,
+        )?;
         if let Some(previous) = &legacy {
             sync_generation(previous.path(), sync_pool.as_ref())?;
         }
@@ -360,7 +510,26 @@ impl Stage {
 
 /// Flush only this generation before making it reachable through dist.
 fn sync_generation(directory: &Path, pool: Option<&rayon::ThreadPool>) -> Result<()> {
-    sync_generation_with(directory, pool, sync_file, sync_directory)
+    sync_generation_filtered(directory, pool, None, sync_file, sync_directory)
+}
+
+// A successful BTRFS_IOC_SNAP_CREATE_V2 commits the snapshot transaction.
+// Inherited files are durable; only modified paths and their parents must
+// join the ordinary generation metadata at the final durability barrier.
+fn current_kind(path: &Path) -> Result<Option<fs::FileType>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir() || meta.is_file(),
+                "invalid staged output type"
+            );
+            Ok(Some(meta.file_type()))
+        }
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn sync_file(path: &Path) -> Result<()> {
@@ -368,17 +537,35 @@ fn sync_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sync_generation_with(
+fn sync_generation_filtered(
     directory: &Path,
     pool: Option<&rayon::ThreadPool>,
+    snapshot: Option<(&Path, &SnapshotChanges)>,
     file_sync: impl Fn(&Path) -> Result<()> + Sync,
     directory_sync: impl Fn(&Path) -> Result<()> + Sync,
 ) -> Result<()> {
-    let mut deepest = 0;
+    let excluded = snapshot.map(|(output, _)| output);
+    let changes = snapshot.map(|(_, changes)| changes);
+    let depth_of = |path: &Path| path.components().count() - directory.components().count();
+    let mut deepest = changes
+        .into_iter()
+        .flat_map(|changes| &changes.directories)
+        .map(|path| depth_of(path))
+        .max()
+        .unwrap_or(0);
+    let dirty_files = changes
+        .into_iter()
+        .flat_map(|changes| &changes.files)
+        .filter_map(|path| match current_kind(path) {
+            Ok(Some(kind)) if kind.is_file() => Some(Ok(path.clone())),
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        });
     // Stream paths directly to the workers. par_bridge does not pre-buffer
     // the iterator, so each worker owns at most one outstanding file sync.
     let files = WalkDir::new(directory)
         .into_iter()
+        .filter_entry(|item| Some(item.path()) != excluded)
         .filter_map(|item| match item {
             Ok(item) if item.file_type().is_file() => Some(Ok(item.into_path())),
             Ok(item) if item.file_type().is_dir() => {
@@ -388,22 +575,33 @@ fn sync_generation_with(
             Ok(_) => None,
             Err(error) => Some(Err(error.into())),
         });
-    sync_paths(files, pool, &file_sync)?;
+    sync_paths(dirty_files.chain(files), pool, &file_sync)?;
     // No directory flush starts before all file flushes complete. Independent
     // siblings can run concurrently, but every child depth must finish before
     // its parents. Rewalk by depth so even directory paths are streamed rather
     // than retained in a generation-sized queue.
     for depth in (0..=deepest).rev() {
+        let dirty_dirs = changes
+            .into_iter()
+            .flat_map(|changes| &changes.directories)
+            .filter(|path| depth_of(path) == depth)
+            .filter_map(|path| match current_kind(path) {
+                Ok(Some(kind)) if kind.is_dir() => Some(Ok(path.clone())),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            });
         let directories = WalkDir::new(directory)
-            .min_depth(depth)
             .max_depth(depth)
             .into_iter()
+            .filter_entry(|item| Some(item.path()) != excluded)
             .filter_map(|item| match item {
-                Ok(item) if item.file_type().is_dir() => Some(Ok(item.into_path())),
+                Ok(item) if item.depth() == depth && item.file_type().is_dir() => {
+                    Some(Ok(item.into_path()))
+                }
                 Ok(_) => None,
                 Err(error) => Some(Err(error.into())),
             });
-        sync_paths(directories, pool, &directory_sync)?;
+        sync_paths(dirty_dirs.chain(directories), pool, &directory_sync)?;
     }
     Ok(())
 }
@@ -433,6 +631,17 @@ pub(super) fn sync_directory(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 pub(super) fn sync_directory(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+pub(super) fn stage_file(source: &Path, target: &Path) -> Result<()> {
+    match fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::CrossesDevices => {
+            copy_file(source, target)?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn copy_file(source: &Path, target: &Path) -> Result<u64> {
@@ -556,6 +765,108 @@ mod sync_tests {
     use std::sync::Mutex;
 
     #[test]
+    fn snapshot_sync_flushes_only_modified_paths_and_generation_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dist = root.join("dist");
+        for path in ["dist/changed", "dist/removed", "dist/stable", "private"] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        for path in [
+            "dist/changed/new",
+            "dist/stable/inherited",
+            "private/secret",
+            "manifest.json",
+            "lease",
+        ] {
+            fs::write(root.join(path), "content").unwrap();
+        }
+        let changes = SnapshotChanges::new(&dist, &BTreeSet::from(["changed/new", "removed/old"]));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let events = Mutex::new(Vec::new());
+        let record = |path: &Path, directory| {
+            events
+                .lock()
+                .unwrap()
+                .push((directory, path.strip_prefix(root).unwrap().to_owned()));
+            Ok(())
+        };
+        sync_generation_filtered(
+            root,
+            Some(&pool),
+            Some((&dist, &changes)),
+            |path| record(path, false),
+            |path| record(path, true),
+        )
+        .unwrap();
+        let events = events.into_inner().unwrap();
+        let files: BTreeSet<_> = events
+            .iter()
+            .filter(|(dir, _)| !dir)
+            .map(|(_, path)| path.as_path())
+            .collect();
+        assert_eq!(
+            files,
+            BTreeSet::from([
+                Path::new("dist/changed/new"),
+                Path::new("private/secret"),
+                Path::new("manifest.json"),
+                Path::new("lease")
+            ])
+        );
+        let dirs: BTreeSet<_> = events
+            .iter()
+            .filter(|(dir, _)| *dir)
+            .map(|(_, path)| path.as_path())
+            .collect();
+        assert_eq!(
+            dirs,
+            BTreeSet::from([
+                Path::new("dist/changed"),
+                Path::new("dist/removed"),
+                Path::new("dist"),
+                Path::new("private"),
+                Path::new("")
+            ])
+        );
+        assert!(events[..files.len()].iter().all(|(dir, _)| !dir));
+        assert_eq!(events.last().unwrap(), &(true, PathBuf::new()));
+        let failed = sync_generation_filtered(
+            root,
+            Some(&pool),
+            Some((&dist, &changes)),
+            |path| {
+                if path == dist.join("changed/new") {
+                    anyhow::bail!("selective file failure")
+                } else {
+                    Ok(())
+                }
+            },
+            |_| panic!("directory sync after failed snapshot file sync"),
+        );
+        assert!(format!("{:#}", failed.unwrap_err()).contains("selective file failure"));
+        let failed = sync_generation_filtered(
+            root,
+            Some(&pool),
+            Some((&dist, &changes)),
+            |_| Ok(()),
+            |path| {
+                if path == dist.join("removed") {
+                    anyhow::bail!("selective directory failure")
+                } else if path == root || path == dist {
+                    panic!("parent sync after failed snapshot directory sync")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(format!("{:#}", failed.unwrap_err()).contains("selective directory failure"));
+    }
+
+    #[test]
     fn all_files_finish_before_bottom_up_directory_sync_and_errors_stop_publication() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -574,9 +885,10 @@ mod sync_tests {
                 events.lock().unwrap().push((is_directory, path.to_owned()));
                 Ok(())
             };
-            sync_generation_with(
+            sync_generation_filtered(
                 root,
                 selected,
+                None,
                 |path| record(path, false),
                 |path| record(path, true),
             )
@@ -591,16 +903,18 @@ mod sync_tests {
                 .collect();
             assert!(depth.windows(2).all(|pair| pair[0] >= pair[1]));
             assert_eq!(events.last().unwrap(), &(true, root.to_owned()));
-            let failure = sync_generation_with(
+            let failure = sync_generation_filtered(
                 root,
                 selected,
+                None,
                 |_| anyhow::bail!("injected file sync failure"),
                 |_| panic!("directory synced after failed file flush"),
             );
             assert!(format!("{:#}", failure.unwrap_err()).contains("injected file sync failure"));
-            let failure = sync_generation_with(
+            let failure = sync_generation_filtered(
                 root,
                 selected,
+                None,
                 |_| Ok(()),
                 |path| {
                     if path == root.join("a/b") {

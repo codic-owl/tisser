@@ -100,17 +100,15 @@ impl<'a> Decoration<'a> {
             if matches!(surface, Surface::PublicPage | Surface::PrivatePage) {
                 output.prefetch = eligible;
             }
-            let (decorated, usage) = htmx::decorate(html, self.htmx)?;
+            let (decorated, usage) = htmx::decorate(
+                html,
+                self.htmx,
+                self.security
+                    .htmx_policy()
+                    .map(|history| history && !surface.status()),
+            )?;
             output.htmx = usage;
-            html = if let Some(history) = self
-                .security
-                .htmx_policy()
-                .filter(|_| usage.active(self.htmx))
-            {
-                security::harden_htmx(decorated, history && !surface.status())?
-            } else {
-                decorated
-            };
+            html = decorated;
         }
         output.image_candidate = html
             .as_bytes()

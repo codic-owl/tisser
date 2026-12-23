@@ -82,11 +82,15 @@ pub struct BuildTimings {
     pub images: Duration,
     pub pages: Duration,
     pub checks: Duration,
+    pub link_pages_validated: usize,
     pub compression: Duration,
+    pub compression_encoded: usize,
+    pub compression_shared: usize,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct PublicationTimings {
+    pub snapshot: bool,
     pub stage: Duration,
     pub verify: Duration,
     pub manifest: Duration,
@@ -269,19 +273,31 @@ impl std::fmt::Display for BuildReport {
             )?;
             writeln!(
                 f,
-                "Render     images {:.2?}, pages {:.2?} ({} template loads), checks/artifacts {:.2?}, compression {:.2?}",
+                "Render     images {:.2?}, pages {:.2?} ({} template loads), checks/artifacts {:.2?} ({} revalidated), compression {:.2?} ({} encoded, {} shared)",
                 self.timings.images,
                 self.timings.pages,
                 self.template_loads,
                 self.timings.checks,
-                self.timings.compression
+                self.timings.link_pages_validated,
+                self.timings.compression,
+                self.timings.compression_encoded,
+                self.timings.compression_shared
             )?;
         }
         if let Some(timing) = &self.publication {
             writeln!(
                 f,
-                "Publication staging {:.2?}, verification {:.2?}, manifest {:.2?}, sync {:.2?} ({} I/O workers)",
-                timing.stage, timing.verify, timing.manifest, timing.sync, timing.sync_workers
+                "Publication staging {:.2?}, verification {:.2?}, manifest {:.2?}, sync {:.2?} ({} I/O workers{})",
+                timing.stage,
+                timing.verify,
+                timing.manifest,
+                timing.sync,
+                timing.sync_workers,
+                if timing.snapshot {
+                    ", Btrfs snapshot"
+                } else {
+                    ""
+                }
             )?;
         }
         write!(

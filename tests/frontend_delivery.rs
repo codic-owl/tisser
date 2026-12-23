@@ -292,3 +292,57 @@ async fn static_fallback_rejects_symlink_files_and_indexes_in_existing_output() 
         );
     }
 }
+
+#[test]
+fn identical_compression_artifacts_are_shared_across_routes_and_repaired() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path();
+    write(p, "tisser.toml", "[compression]\nenabled=true\nmin_bytes=1");
+    let body = "identical document ".repeat(500);
+    write(p, "app/page.html", &body);
+    write(p, "app/alias/page.html", &body);
+    let builder = Builder::new(p);
+    let cold = builder.build(BuildMode::Incremental).unwrap();
+    assert_eq!(cold.compressed.built, 4);
+    assert_eq!(cold.timings.compression_encoded, 2);
+    assert_eq!(cold.timings.compression_shared, 2);
+    for encoding in ["gz", "br"] {
+        let a = p.join(format!("dist/index.html.{encoding}"));
+        let b = p.join(format!("dist/alias/index.html.{encoding}"));
+        assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+        // The aliases own independent files.
+        fs::write(&b, "corrupt").unwrap();
+        assert_ne!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+    }
+    write(p, "app/third/page.html", &body);
+    let repair = builder.build(BuildMode::Incremental).unwrap();
+    assert_eq!(repair.timings.compression_encoded, 0);
+    assert_eq!(repair.timings.compression_shared, 4);
+    for encoding in ["gz", "br"] {
+        let a = fs::read(p.join(format!("dist/index.html.{encoding}"))).unwrap();
+        for alias in ["alias", "third"] {
+            assert_eq!(
+                a,
+                fs::read(p.join(format!("dist/{alias}/index.html.{encoding}"))).unwrap()
+            );
+        }
+    }
+    // Previous content can serve a new route even if every old route was removed.
+    for path in [
+        "app/page.html",
+        "app/alias/page.html",
+        "app/third/page.html",
+    ] {
+        fs::remove_file(p.join(path)).unwrap();
+    }
+    write(p, "app/new/page.html", &body);
+    let moved = builder.build(BuildMode::Incremental).unwrap();
+    assert_eq!(moved.timings.compression_encoded, 0);
+    assert_eq!(moved.timings.compression_shared, 2);
+    for encoding in ["gz", "br"] {
+        fs::write(p.join(format!("dist/new/index.html.{encoding}")), "corrupt").unwrap();
+    }
+    let rebuilt = builder.build(BuildMode::Incremental).unwrap();
+    assert_eq!(rebuilt.timings.compression_encoded, 2);
+    assert_eq!(rebuilt.timings.compression_shared, 0);
+}

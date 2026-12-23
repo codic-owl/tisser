@@ -1,7 +1,6 @@
 //! Optional opinionated browser security headers and HTMX settings.
 use anyhow::{Context, Result, ensure};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
-use lol_html::{RewriteStrSettings, element, html_content::ContentType, rewrite_str};
 use serde::{Deserialize, Serialize};
 
 pub mod cookies;
@@ -182,57 +181,23 @@ fn harden(value: &mut serde_json::Map<String, serde_json::Value>, history: bool)
     }
 }
 
-pub(crate) fn harden_htmx(html: String, history: bool) -> Result<String> {
-    let mut found = false;
-    let html = rewrite_str(
-        &html,
-        RewriteStrSettings::new().append_element_content_handler(element!(
-            "meta[name=\"htmx-config\"]",
-            |el| {
-                if found {
-                    el.remove();
-                    return Ok(());
-                }
-                found = true;
-                let original = el.get_attribute("content").unwrap_or_default();
-                let decoded = html_escape::decode_html_entities(&original);
-                let mut config: serde_json::Map<String, serde_json::Value> =
-                    if decoded.trim().is_empty() {
-                        serde_json::Map::new()
-                    } else {
-                        serde_json::from_str(&decoded)
-                            .map_err(|e| anyhow::anyhow!("invalid htmx-config meta: {e}"))?
-                    };
-                harden(&mut config, history);
-                el.set_attribute("content", &serde_json::to_string(&config)?)?;
-                Ok(())
-            }
-        )),
-    )?;
-    if found {
-        return Ok(html);
-    }
-    let mut config = serde_json::Map::new();
+pub(crate) fn hardened_htmx_content(original: &str, history: bool) -> Result<String> {
+    let decoded = html_escape::decode_html_entities(original);
+    let mut config: serde_json::Map<String, serde_json::Value> = if decoded.trim().is_empty() {
+        serde_json::Map::new()
+    } else {
+        serde_json::from_str(&decoded)
+            .map_err(|e| anyhow::anyhow!("invalid htmx-config meta: {e}"))?
+    };
     harden(&mut config, history);
-    let tag = format!(
+    Ok(serde_json::to_string(&config)?)
+}
+
+pub(crate) fn hardened_htmx_tag(history: bool) -> Result<String> {
+    Ok(format!(
         "<meta name=\"htmx-config\" content='{}'>",
-        html_escape::encode_quoted_attribute(&serde_json::to_string(&config)?)
-    );
-    let mut inserted = false;
-    let mut html = rewrite_str(
-        &html,
-        RewriteStrSettings::new().append_element_content_handler(element!("head", |el| {
-            if !inserted {
-                el.prepend(&tag, ContentType::Html);
-                inserted = true;
-            }
-            Ok(())
-        })),
-    )?;
-    if !inserted {
-        html.insert_str(0, &tag);
-    }
-    Ok(html)
+        html_escape::encode_quoted_attribute(&hardened_htmx_content("", history)?)
+    ))
 }
 
 /// Header directives for Nginx, derived from the same published policy as

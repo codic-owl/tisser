@@ -47,52 +47,95 @@ pub(crate) fn path() -> String {
     format!("_next-rust/htmx-{}.js", crate::build::digest(SCRIPT))
 }
 
-pub(crate) fn decorate(html: String, config: &HtmxConfig) -> Result<(String, Usage)> {
+pub(crate) fn decorate(
+    html: String,
+    config: &HtmxConfig,
+    history: Option<bool>,
+) -> Result<(String, Usage)> {
     let mut usage = Usage::default();
+    let mut has_config = false;
     let lower = html.to_ascii_lowercase();
     if lower.contains("hx-") || lower.contains("htmx") {
         rewrite_str(
             &html,
-            RewriteStrSettings::new().append_element_content_handler(element!("*", |el| {
-                if let Some(mark) = el.get_attribute("data-htmx") {
-                    usage.on |= mark.eq_ignore_ascii_case("on");
-                    usage.off |= mark.eq_ignore_ascii_case("off");
+            RewriteStrSettings::new()
+                .append_element_content_handler(element!("meta[name=\"htmx-config\"]", |_| {
+                    has_config = true;
+                    Ok(())
+                }))
+                .append_element_content_handler(element!("*", |el| {
+                    if let Some(mark) = el.get_attribute("data-htmx") {
+                        usage.on |= mark.eq_ignore_ascii_case("on");
+                        usage.off |= mark.eq_ignore_ascii_case("off");
+                    }
+                    usage.used |= el.attributes().iter().any(|a| {
+                        let name = a.name();
+                        let name = name.strip_prefix("data-").unwrap_or(&name);
+                        name.starts_with("hx-") && name != "hx-disable"
+                    });
+                    if el.tag_name() == "script"
+                        && let Some(src) = el.get_attribute("src")
+                    {
+                        let src = src.split(['?', '#']).next().unwrap_or("");
+                        let file = src.rsplit('/').next().unwrap_or("");
+                        usage.authored |= file.eq_ignore_ascii_case("htmx.js")
+                            || file.eq_ignore_ascii_case("htmx.min.js")
+                            || file.starts_with("htmx-");
+                    }
+                    Ok(())
+                })),
+        )?;
+    }
+    let inject = usage.inject(config);
+    let history = history.filter(|_| usage.active(config));
+    if !inject && history.is_none() {
+        return Ok((html, usage));
+    }
+    let script = inject.then(|| format!("<script src=\"/{}\" defer></script>", path()));
+    let meta = history
+        .filter(|_| !has_config)
+        .map(crate::security::hardened_htmx_tag)
+        .transpose()?;
+    let mut inserted = false;
+    let mut found = false;
+    let mut decorated = rewrite_str(
+        &html,
+        RewriteStrSettings::new()
+            .append_element_content_handler(element!("meta[name=\"htmx-config\"]", |el| {
+                if let Some(history) = history {
+                    if found {
+                        el.remove();
+                    } else {
+                        found = true;
+                        let content = crate::security::hardened_htmx_content(
+                            &el.get_attribute("content").unwrap_or_default(),
+                            history,
+                        )?;
+                        el.set_attribute("content", &content)?;
+                    }
                 }
-                usage.used |= el.attributes().iter().any(|a| {
-                    let name = a.name();
-                    let name = name.strip_prefix("data-").unwrap_or(&name);
-                    name.starts_with("hx-") && name != "hx-disable"
-                });
-                if el.tag_name() == "script"
-                    && let Some(src) = el.get_attribute("src")
-                {
-                    let src = src.split(['?', '#']).next().unwrap_or("");
-                    let file = src.rsplit('/').next().unwrap_or("");
-                    usage.authored |= file.eq_ignore_ascii_case("htmx.js")
-                        || file.eq_ignore_ascii_case("htmx.min.js")
-                        || file.starts_with("htmx-");
+                Ok(())
+            }))
+            .append_element_content_handler(element!("head", |el| {
+                if !inserted {
+                    if let Some(tag) = &meta {
+                        el.prepend(tag, ContentType::Html);
+                    }
+                    if let Some(tag) = &script {
+                        el.append(tag, ContentType::Html);
+                    }
+                    inserted = true;
                 }
                 Ok(())
             })),
-        )?;
-    }
-    if !usage.inject(config) {
-        return Ok((html, usage));
-    }
-    let tag = format!("<script src=\"/{}\" defer></script>", path());
-    let mut inserted = false;
-    let mut decorated = rewrite_str(
-        &html,
-        RewriteStrSettings::new().append_element_content_handler(element!("head", |el| {
-            if !inserted {
-                el.append(&tag, ContentType::Html);
-                inserted = true;
-            }
-            Ok(())
-        })),
     )?;
     if !inserted {
-        decorated.push_str(&tag);
+        if let Some(tag) = &meta {
+            decorated.insert_str(0, tag);
+        }
+        if let Some(tag) = &script {
+            decorated.push_str(tag);
+        }
     }
     Ok((decorated, usage))
 }
@@ -167,4 +210,44 @@ pub fn trigger(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardening_and_injection_preserve_authored_meta_and_headless_documents() {
+        let config = HtmxConfig {
+            mode: HtmxMode::Auto,
+        };
+        let html = r#"<html><head><title>Example</title><meta name="htmx-config" content='{"timeout":10,"allowEval":true}'><meta name="htmx-config" content='bad'></head><body hx-get="/fragment.html"></body></html>"#;
+        let (decorated, usage) = decorate(html.into(), &config, Some(false)).unwrap();
+        assert!(usage.inject(&config));
+        assert_eq!(decorated.matches("name=\"htmx-config\"").count(), 1);
+        assert!(decorated.contains("timeout"));
+        assert!(decorated.contains("historyCacheSize"));
+        assert!(decorated.contains(&format!(
+            "<script src=\"/{}\" defer></script></head>",
+            path()
+        )));
+        let (headless, _) = decorate(
+            "<button hx-get='/fragment.html'>Load</button>".into(),
+            &config,
+            Some(true),
+        )
+        .unwrap();
+        assert!(headless.starts_with("<meta name=\"htmx-config\""));
+        assert!(headless.ends_with(&format!("<script src=\"/{}\" defer></script>", path())));
+        assert!(!headless.contains("historyCacheSize"));
+        assert!(
+            decorate(
+                "<button hx-get='/fragment.html'></button><meta name='htmx-config' content='bad'>"
+                    .into(),
+                &config,
+                Some(false)
+            )
+            .is_err()
+        );
+    }
 }

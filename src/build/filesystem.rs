@@ -255,6 +255,29 @@ pub(super) fn write_compressed_atomic(
     })
 }
 
+/// Copy a verified representation with bounded buffering and independent ownership.
+pub(super) fn copy_verified_atomic(path: &Path, source: &Path, expected: &str) -> Result<()> {
+    atomic_write(path, true, |file| {
+        let mut reader = BufReader::new(fs::File::open(source)?);
+        let mut hash = blake3::Hasher::new();
+        let mut bytes = [0u8; 64 * 1024];
+        loop {
+            let count = reader.read(&mut bytes)?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&bytes[..count]);
+            file.write_all(&bytes[..count])?;
+        }
+        ensure!(
+            hash.finalize().to_hex().as_str() == expected,
+            "compressed output changed during reuse: {}",
+            source.display()
+        );
+        Ok(())
+    })
+}
+
 fn atomic_write<T>(
     path: &Path,
     public: bool,

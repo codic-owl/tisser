@@ -168,6 +168,11 @@ impl EvaluatedBuild {
             collections,
         };
         let unchanged = previous_output != lifecycle.output_dir
+            && !old
+                .entries
+                .values()
+                .chain(old.private_entries.values())
+                .any(|entry| entry.legacy_link_facts)
             && built.is_empty()
             && private_built.is_empty()
             && manifest_digest(&old)? == manifest_digest(&manifest)?;
@@ -192,6 +197,7 @@ impl EvaluatedBuild {
                 &previous_output,
                 &replaced,
                 fast_index.then_some(&manifest.entries),
+                config.cache.generation_snapshots,
             )?;
             for path in old
                 .entries
@@ -203,7 +209,7 @@ impl EvaluatedBuild {
             for path in built {
                 let target = stage.output().join(&path);
                 fs::create_dir_all(target.parent().context("staged output parent")?)?;
-                fs::rename(spool.path().join("public").join(&path), &target)
+                publication::stage_file(&spool.path().join("public").join(&path), &target)
                     .with_context(|| format!("stage output {path}"))?;
             }
             if !manifest.private_entries.is_empty() {
@@ -225,6 +231,7 @@ impl EvaluatedBuild {
             }
             let mut timings = PublicationTimings {
                 stage: stage_start.elapsed(),
+                snapshot: stage.used_snapshot(),
                 ..Default::default()
             };
             let verify_start = Instant::now();

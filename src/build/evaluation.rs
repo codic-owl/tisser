@@ -280,7 +280,7 @@ impl Evaluation<'_> {
                 Input::Render(render) => Some(render.source.clone()),
                 _ => None,
             },
-            link_facts: None,
+            legacy_link_facts: false,
             dependencies,
             env_dependencies,
             image_dependencies,

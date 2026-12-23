@@ -127,6 +127,7 @@ pub(crate) fn decorate(
     let mut count = 0;
     let mut outlets = BTreeSet::new();
     let mut invalid = false;
+    let mut nested = false;
     rewrite_str(
         &html,
         RewriteStrSettings::new()
@@ -143,7 +144,14 @@ pub(crate) fn decorate(
                     invalid = true;
                 }
                 Ok(())
-            })),
+            }))
+            .append_element_content_handler(element!(
+                "[data-next-rust-outlet] [data-next-rust-outlet]",
+                |_| {
+                    nested = true;
+                    Ok(())
+                }
+            )),
     )?;
     let Some(shell) = shell else {
         return Ok((html, false));
@@ -155,17 +163,6 @@ pub(crate) fn decorate(
         count == 1 && marker(&shell) && !invalid && !outlets.is_empty(),
         "navigation requires a valid shell and unique named outlets"
     );
-    let mut nested = false;
-    rewrite_str(
-        &html,
-        RewriteStrSettings::new().append_element_content_handler(element!(
-            "[data-next-rust-outlet] [data-next-rust-outlet]",
-            |_| {
-                nested = true;
-                Ok(())
-            }
-        )),
-    )?;
     ensure!(!nested, "navigation outlets cannot be nested");
     let authored = rewrite_str(
         &html,

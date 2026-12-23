@@ -12,7 +12,10 @@ use super::{
         read_indexed_templates, validate_output_paths, validate_route_data,
     },
     evaluation::{Decision, Evaluation, Outcome},
-    filesystem::{ensure_directory, reject_symlink, write_compressed_atomic},
+    filesystem::{
+        copy_verified_atomic, ensure_directory, reject_symlink, verify_existing,
+        write_compressed_atomic,
+    },
     manifest::{Entry, Input, Kind, Manifest, Plan, Plans, RouteMetadata, Sources},
     publication, render_tests,
     renderer::TemplateCache,
@@ -375,7 +378,7 @@ impl PreparedBuild {
             private: true,
             ..evaluation.context
         };
-        let mut private_outcomes = evaluation.evaluate_non_images(
+        let private_outcomes = evaluation.evaluate_non_images(
             &self.private_plans,
             &private_context,
             &self.old.private_entries,
@@ -384,8 +387,8 @@ impl PreparedBuild {
         templates.release_idle();
         let started = Instant::now();
         let mut warnings = evaluation.add_route_artifacts(&mut self.plans, &mut outcomes)?;
-        let checked_pages = if lifecycle.options.check {
-            let (count, check_warnings) = checks::validate(
+        let (checked_pages, validated_pages) = if lifecycle.options.check {
+            let (count, validated, check_warnings) = checks::validate(
                 checks::CheckContext {
                     base: &self.base,
                     plans: &self.plans,
@@ -396,17 +399,19 @@ impl PreparedBuild {
                     images: &self.assets.image_catalog,
                     unmanaged: &self.unmanaged,
                 },
-                &mut outcomes,
+                &outcomes,
                 pool,
                 &lifecycle.resources,
+                &lifecycle.cache_dir.join("checks-public.sqlite"),
+                lifecycle.mode == BuildMode::Full,
             )?;
             warnings.extend(check_warnings);
             if private_outcomes.is_empty() {
-                count
+                (count, validated)
             } else {
                 let mut known_public = self.unmanaged.clone();
                 known_public.extend(self.plans.keys().cloned());
-                let (private_count, private_warnings) = checks::validate(
+                let (private_count, private_validated, private_warnings) = checks::validate(
                     checks::CheckContext {
                         base: &self.base,
                         plans: &self.private_plans,
@@ -417,19 +422,24 @@ impl PreparedBuild {
                         images: &self.assets.image_catalog,
                         unmanaged: &known_public,
                     },
-                    &mut private_outcomes,
+                    &private_outcomes,
                     pool,
                     &lifecycle.resources,
+                    &lifecycle.cache_dir.join("checks-private.sqlite"),
+                    lifecycle.mode == BuildMode::Full,
                 )?;
                 warnings.extend(private_warnings);
-                count + private_count
+                (count + private_count, validated + private_validated)
             }
         } else {
-            0
+            (0, 0)
         };
         details.checks = started.elapsed();
+        details.link_pages_validated = validated_pages;
         let started = Instant::now();
-        evaluation.add_compression(&mut self.plans, &mut outcomes)?;
+        let (encoded, shared) = evaluation.add_compression(&mut self.plans, &mut outcomes)?;
+        details.compression_encoded = encoded;
+        details.compression_shared = shared;
         details.compression = started.elapsed();
         validate_output_paths(&self.plans)?;
         Ok(EvaluatedBuild {
@@ -694,7 +704,9 @@ impl BuildEvaluation<'_> {
         &self,
         plans: &mut Plans,
         outcomes: &mut Vec<(String, Outcome)>,
-    ) -> Result<()> {
+    ) -> Result<(usize, usize)> {
+        let encoded = AtomicUsize::new(0);
+        let shared = AtomicUsize::new(0);
         if self.config.compression.enabled {
             let candidates = self.pool.install(|| {
                 outcomes
@@ -744,33 +756,90 @@ impl BuildEvaluation<'_> {
                     })
                     .collect::<Result<Vec<_>>>()
             })?;
+            // A compression key describes the input bytes, encoder and settings.
+            // Process aliases together so only one encoder allocation is needed.
+            let mut groups = BTreeMap::<_, (Vec<_>, u64)>::new();
+            for (job, weight) in candidates.into_iter().flatten() {
+                let group = groups.entry(job.1.key.clone()).or_default();
+                group.0.push(job);
+                group.1 = group.1.max(weight);
+            }
+            let mut previous = BTreeMap::<&str, Vec<_>>::new();
+            if self.context.mode != BuildMode::Full {
+                for (path, entry) in &self.old.entries {
+                    if entry.kind == Kind::Compressed {
+                        previous.entry(&entry.key).or_default().push((path, entry));
+                    }
+                }
+            }
             let compressed = self.resources.map(
                 self.pool,
-                candidates.into_iter().flatten(),
+                groups.into_values(),
                 "compress output",
-                |(name, plan, decision, source, expected, encoding)| {
-                    let outcome = match decision {
-                        Decision::Reused(entry) => Outcome::Reused(*entry),
-                        Decision::Build(reason) => {
-                            let hash = write_compressed_atomic(
-                                &self.context.spool.join(&name),
-                                &source,
-                                expected,
-                                &self.config.compression,
-                                encoding,
-                            )?;
-                            self.context.compressed_outcome(&plan, reason, hash)
+                |group| {
+                    let mut representative =
+                        group.iter().find_map(|(name, _, decision, _, _, _)| {
+                            if let Decision::Reused(entry) = decision {
+                                Some((self.context.dist.join(name), entry.output_hash.clone()))
+                            } else {
+                                None
+                            }
+                        });
+                    if representative.is_none()
+                        && let Some(old) = previous.get(group[0].1.key.as_str())
+                    {
+                        for (path, entry) in old {
+                            let source = self.context.dist.join(path);
+                            if verify_existing(&source, entry, false)?.is_some() {
+                                representative = Some((source, entry.output_hash.clone()));
+                                break;
+                            }
                         }
-                    };
-                    Ok((name, plan, outcome))
+                    }
+                    let mut results = Vec::with_capacity(group.len());
+                    for (name, plan, decision, source, expected, encoding) in group {
+                        let outcome = match decision {
+                            Decision::Reused(entry) => Outcome::Reused(*entry),
+                            Decision::Build(reason) => {
+                                let target = self.context.spool.join(&name);
+                                let hash = if let Some((artifact, hash)) = &representative {
+                                    ensure!(
+                                        file_index::digest_file(&source)? == expected,
+                                        "output changed during compression: {}",
+                                        source.display()
+                                    );
+                                    copy_verified_atomic(&target, artifact, hash)?;
+                                    shared.fetch_add(1, Ordering::Relaxed);
+                                    hash.clone()
+                                } else {
+                                    let hash = write_compressed_atomic(
+                                        &target,
+                                        &source,
+                                        expected,
+                                        &self.config.compression,
+                                        encoding,
+                                    )?;
+                                    representative = Some((target, hash.clone()));
+                                    encoded.fetch_add(1, Ordering::Relaxed);
+                                    hash
+                                };
+                                self.context.compressed_outcome(&plan, reason, hash)
+                            }
+                        };
+                        results.push((name, plan, outcome));
+                    }
+                    Ok(results)
                 },
             )?;
-            for (name, plan, outcome) in compressed {
+            for (name, plan, outcome) in compressed.into_iter().flatten() {
                 insert_plan(plans, name.clone(), plan)?;
                 outcomes.push((name, outcome));
             }
         }
-        Ok(())
+        Ok((
+            encoded.load(Ordering::Relaxed),
+            shared.load(Ordering::Relaxed),
+        ))
     }
 }
 

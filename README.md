@@ -123,8 +123,14 @@ tiss build --test-render    # full render validation, fixtures only, no publicat
 
 Normal builds evaluate the actual candidate HTML, warn about unresolved local links,
 anchors, assets and static HTMX fragment targets before publishing, and continue after
-warnings. Existing verified documents carry forward their link/anchor facts, so warm
-checks need not reparse every HTML file. Dynamic endpoints and application-owned API
+warnings. The private SQLite check cache stores compressed link facts, anchors,
+reverse dependencies and warning results keyed by verified HTML hashes. Warm builds
+revalidate changed documents and incoming links to changed or missing files, anchors,
+redirects and deferred images. A change to the base URL or runtime route patterns
+revalidates the full inventory. A full build
+reconstructs the cache, and missing, incompatible or damaged cache files are rebuilt
+automatically. The cache is separate from the generation manifest and is reconciled
+against the candidate after rollback or validation-only builds. Dynamic endpoints and application-owned API
 paths are not treated as missing static files. Template syntax, conflicting routes,
 unsafe paths and other build errors remain errors even with `--nocheck`.
 
@@ -240,6 +246,8 @@ png_compression = "best"
 [cache]
 enabled = true
 incremental_index = true
+# Optional on Linux/Btrfs with btrfs-progs installed:
+generation_snapshots = false
 fingerprint_assets = true
 immutable_max_age = 31536000
 html_max_age = 0
@@ -932,6 +940,22 @@ The build engine is independent of Axum (`src/build.rs`). It uses BLAKE3, Rayon 
 Builds detect available CPU workers and memory automatically, accounting for host headroom and Linux container memory limits. `tiss build --memory-limit 2GiB` (also available for `check`) sets an upper bound on the automatic memory budget. Sizes accept bytes (`B`), `KiB`, `MiB`, and `GiB`; a bare integer means MiB. The library equivalent is `Builder::with_build_memory_limit(bytes)`. `RAYON_NUM_THREADS` can further restrict framework Rayon workers. Publication uses up to eight independent I/O workers for per-file and bottom-up directory synchronization, with concurrency limited by the current build memory headroom. Each worker handles one path at a time, and publication waits for all required sync operations. A tight budget falls back to serial synchronization. Some codecs use internal threads. Collection loads adapt within their configured maximum batch size, independent image sources and rendering jobs are admitted according to estimated working sets, and compression streams through bounded buffers. The build report includes the effective limit, observed RSS, template loads and per-phase timings. Memory estimates guide scheduling and early errors when a job cannot fit. External providers, codecs, and other processes can allocate independently, so use a container or OS memory limit when hard enforcement is required. Build hooks can inspect `ctx.resources.workers()`, `memory_limit_bytes()`, `available_memory_bytes()` and `require_memory(bytes, operation)` to budget application work.
 
 The builder holds the site build lock across discovery, evaluation and publication. Rendered files are staged on disk, and the previous complete site remains live until the entire next generation and its manifest are ready. A single directory-link switch activates the new generation. The persistent manifest and collection checkpoint belong to that generation. Unchanged builds do not create a new generation. Image variants and generated sitemap/prefetch files are separately cached and counted. A warm build in strict mode enumerates inputs and outputs. The optional persistent file-identity index reuses app/public/output directory inventories if all directory stamps match, avoids reading/hashing unchanged public files and verified outputs, and skips redundant staged-copy hashing when the source and independent copy identities remain verified (device, inode, size, mtime and ctime). Changes to directory entries fall back to full discovery; file contents are still checked independently of the directory listing. Lazy asset bytes are materialized only when needed for a dirty output/image. Set `[cache] incremental_index=true` to opt in on a trusted high-resolution local filesystem. Strict hashing is the default, and is required on untrusted/coarse/network filesystems: nonzero nanoseconds alone cannot prove timestamp precision. Unsupported file identities and changed stamps fall back to content verification. A full build always reads actual inputs. This is independent of HTTP caching. Reported Index counts show the fast path. Route enumeration is still O(number of routes); there is no external watching or assumption that an unreported external change cannot occur. A site's Cargo.lock and optional `.with_build_revision("my-renderer-v2")` participate in invalidation. Shared parameter records and a capped reusable key-serialization buffer avoid unnecessary data copies. Collections keep their payloads in content-addressed private cache files. With the optional file-identity index, verified unchanged collection payloads can reuse their stamps; rendering still verifies payload content on access. The build reuses bounded compiled template environments across renders while tracking each page’s actual dependencies and checking route access on each template lookup. The render worker pool writes completed outputs to a temporary disk workspace. The default build report includes the prepare, render and publish timings, output counts and grouped reasons for rebuilt outputs.
+
+For Linux sites on Btrfs, set `[cache] generation_snapshots = true` to create public
+generation subvolumes and snapshot the previous complete public output. Unchanged
+files share extents while each generation owns an independent writable tree.
+The snapshot transaction is durable before publication; newly written or removed
+paths and their directories are synchronized before the atomic dist switch.
+Private artifacts, manifests and generation leases retain their normal lifecycle.
+The `btrfs` command from btrfs-progs is required for the optional optimization.
+Unsupported filesystems, missing commands and inventories with nested subvolumes
+or mount points use the ordinary copy/reflink path. Static export still contains
+ordinary files. The publication timing indicates when a snapshot was used.
+Compression also shares representations across routes with the same verified
+content hash and encoder settings, while each route retains its own file.
+Render timing reports the number of encodes, shared representations and
+revalidated link documents.
+
 
 ### Atomic publication and recovery
 

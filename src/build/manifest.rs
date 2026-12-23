@@ -1,5 +1,5 @@
 //! Build manifest, route plans and render dependency model.
-use super::{MANIFEST_VERSION, checks, collection_cache, directives, filesystem::safe_relative};
+use super::{MANIFEST_VERSION, collection_cache, directives, filesystem::safe_relative};
 use crate::{
     assets::{AssetCatalog, AssetDeps},
     env::{EnvDeps, PublicEnv},
@@ -35,14 +35,25 @@ pub(super) enum Kind {
     Compressed,
 }
 
+// Discard legacy inline check facts without allocating the old document graph.
+fn legacy_link_facts<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(decoder)?;
+    Ok(true)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Entry {
     pub(super) kind: Kind,
     pub(super) key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) route_source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) link_facts: Option<Arc<checks::Facts>>,
+    #[serde(
+        default,
+        rename = "link_facts",
+        deserialize_with = "legacy_link_facts",
+        skip_serializing
+    )]
+    pub(super) legacy_link_facts: bool,
     pub(super) dependencies: Dependencies,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) env_dependencies: EnvDeps,

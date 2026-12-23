@@ -445,6 +445,8 @@ pub struct CacheConfig {
     /// Opt-in for trusted high-resolution local filesystems. Independent of
     /// HTTP cache.enabled; false (default) always hashes contents.
     pub incremental_index: bool,
+    /// Create independent public generations using Btrfs snapshots when available.
+    pub generation_snapshots: bool,
     pub fingerprint_assets: bool,
     pub immutable_max_age: u64,
     pub html_max_age: u64,
@@ -458,6 +460,7 @@ impl Default for CacheConfig {
         Self {
             enabled: false,
             incremental_index: false,
+            generation_snapshots: false,
             fingerprint_assets: true,
             immutable_max_age: 31_536_000,
             html_max_age: 0,

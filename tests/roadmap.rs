@@ -579,3 +579,109 @@ fn build_memory_limit_cli_rejects_oversized_work_without_publication() {
     assert!((1..=256).contains(&limit));
     assert_eq!(read(root, "dist/index.html"), "next");
 }
+
+#[test]
+fn incremental_checks_follow_target_changes_recover_cache_and_reconcile_rollback() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path();
+    write(
+        p,
+        "app/page.html",
+        r#"<a href="/target/#present">target</a><img src="/asset.png">"#,
+    );
+    write(p, "app/target/page.html", r#"<a id="present">target</a>"#);
+    write(p, "app/unrelated/page.html", "unrelated");
+    write(p, "public/asset.png", "not an image");
+    let first = build(p);
+    assert_eq!(first.timings.link_pages_validated, 3);
+    assert!(first.warnings.is_empty());
+    assert!(!read(p, ".next-rust/manifest.json").contains("link_facts"));
+    let warm = build(p);
+    assert_eq!(warm.timings.link_pages_validated, 0);
+    assert_eq!(warm.warnings, first.warnings);
+
+    write(
+        p,
+        "app/target/page.html",
+        r#"<a id="present">changed body</a>"#,
+    );
+    assert_eq!(build(p).timings.link_pages_validated, 1);
+    write(
+        p,
+        "app/target/page.html",
+        r#"<a id="other">changed anchor</a>"#,
+    );
+    let changed = build(p);
+    assert_eq!(changed.timings.link_pages_validated, 2);
+    assert!(
+        changed
+            .warnings
+            .iter()
+            .any(|w| w.contains("missing anchor"))
+    );
+
+    // A validation-only run may change the derived cache without publication.
+    write(p, "app/target/page.html", r#"<a id="present">restored</a>"#);
+    let checked = Builder::new(p)
+        .build_with(BuildOptions {
+            publish: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(checked.warnings.is_empty());
+    write(
+        p,
+        "app/target/page.html",
+        r#"<a id="other">changed anchor</a>"#,
+    );
+    assert_eq!(build(p).warnings, changed.warnings);
+    fs::remove_file(p.join("public/asset.png")).unwrap();
+    let missing = build(p);
+    assert_eq!(missing.timings.link_pages_validated, 1);
+    assert!(missing.warnings.iter().any(|w| w.contains("missing asset")));
+
+    fs::remove_file(p.join("app/target/page.html")).unwrap();
+    let removed = build(p);
+    assert_eq!(removed.timings.link_pages_validated, 1);
+    assert!(removed.warnings.iter().any(|w| w.contains("broken link")));
+    write(p, "app/target/page.html", r#"<a id="present">restored</a>"#);
+    assert_eq!(build(p).warnings.len(), 1);
+    fs::write(p.join(".next-rust/checks-public.sqlite"), "corrupt").unwrap();
+    let recovered = build(p);
+    assert_eq!(recovered.timings.link_pages_validated, 3);
+    assert_eq!(recovered.warnings.len(), 1);
+    let strict = Builder::new(p).build(BuildMode::Full).unwrap();
+    assert_eq!(strict.timings.link_pages_validated, 3);
+    assert_eq!(strict.warnings, recovered.warnings);
+
+    // Legacy manifests are migrated even for a warm site, without retaining facts.
+    let manifest = p.join(".next-rust/manifest.json");
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    legacy["entries"]["index.html"]["link_facts"] = json!({"version":1,"anchors":[],"links":[]});
+    fs::write(&manifest, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    build(p);
+    assert!(!read(p, ".next-rust/manifest.json").contains("link_facts"));
+}
+
+#[test]
+fn adding_and_removing_redirects_only_revalidates_incoming_links() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path();
+    write(p, "app/page.html", r#"<a href="/legacy/">old route</a>"#);
+    write(p, "app/target/page.html", "target");
+    write(p, "app/unrelated/page.html", "unrelated");
+    let initial = build(p);
+    assert_eq!(initial.warnings.len(), 1);
+    write(
+        p,
+        "redirects.toml",
+        "[[redirects]]\nfrom='/legacy/'\nto='/target/'\n",
+    );
+    let added = build(p);
+    assert_eq!(added.timings.link_pages_validated, 1);
+    assert!(added.warnings.is_empty());
+    fs::remove_file(p.join("redirects.toml")).unwrap();
+    let removed = build(p);
+    assert_eq!(removed.timings.link_pages_validated, 1);
+    assert_eq!(removed.warnings, initial.warnings);
+}

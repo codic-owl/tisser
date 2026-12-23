@@ -25,6 +25,15 @@ impl Stamp {
     pub fn read(path: &Path) -> Option<Self> {
         Self::from_metadata(&fs::symlink_metadata(path).ok()?)
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_snapshot(self, other: Self) -> bool {
+        // Btrfs gives the snapshot a new device identity but preserves the
+        // file inode, timestamps and size. Use only after a verified snapshot.
+        Self {
+            device: other.device,
+            ..self
+        } == other
+    }
     #[cfg(unix)]
     pub fn from_metadata(m: &fs::Metadata) -> Option<Self> {
         if !m.file_type().is_file() {
